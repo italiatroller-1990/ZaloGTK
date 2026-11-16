@@ -30,4 +30,4 @@ Zalo's official desktop client is built on Electron, which is heavy on resources
 
 ## License
 
-TBD
+Apache 2.0
