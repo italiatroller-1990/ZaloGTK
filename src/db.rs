@@ -14,7 +14,7 @@ use zca_rust::{ThreadType, ZaloMessage};
 
 /// Current schema version (`PRAGMA user_version`). Bump and add a migration
 /// step in [`migrate`] whenever the schema changes.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// A message as stored on disk (and handed back on restore).
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +31,11 @@ pub struct StoredMessage {
     pub raw: String,
     /// 0 = DM / user thread, 1 = group.
     pub thread_type: u8,
+    /// Receipt state of our own messages (see `model::Receipt`): 0 sent,
+    /// 1 delivered, 2 seen.
+    pub receipt: u8,
+    /// Reactions as `[{"u": user_id, "i": rIcon code}, …]`.
+    pub reactions: String,
 }
 
 impl StoredMessage {
@@ -45,6 +50,8 @@ impl StoredMessage {
             msg_type: m.msg_type.clone(),
             raw: m.raw.to_string(),
             thread_type: thread_type_code(m.thread_type),
+            receipt: 0,
+            reactions: "[]".into(),
         }
     }
 
@@ -63,6 +70,8 @@ pub struct StoredConversation {
     pub thread_id: String,
     pub thread_type: u8,
     pub last_ts: i64,
+    /// Everything up to this time was read.
+    pub last_read_ts: i64,
 }
 
 pub fn thread_type_code(tt: ThreadType) -> u8 {
@@ -147,7 +156,7 @@ impl Db {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
             let mut stmt = conn
-                .prepare("SELECT thread_id, thread_type, last_ts FROM conversations ORDER BY last_ts DESC")
+                .prepare("SELECT thread_id, thread_type, last_ts, last_read_ts FROM conversations ORDER BY last_ts DESC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| {
@@ -155,6 +164,7 @@ impl Db {
                         thread_id: row.get(0)?,
                         thread_type: row.get(1)?,
                         last_ts: row.get(2)?,
+                        last_read_ts: row.get(3).unwrap_or(0),
                     })
                 })
                 .map_err(|e| e.to_string())?;
@@ -172,7 +182,7 @@ impl Db {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type
+                    "SELECT msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type, receipt, reactions
                      FROM messages WHERE thread_id = ?1
                      ORDER BY ts DESC, msg_id DESC LIMIT ?2",
                 )
@@ -201,14 +211,72 @@ impl Db {
         .await
         .map_err(|e| format!("cache task failed: {e}"))?
     }
+
+    /// Store the read cursor of a conversation (monotone).
+    pub async fn set_last_read(&self, thread_id: &str, ts: i64) -> Result<(), String> {
+        let (thread_id, v) = (thread_id.to_string(), ts);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            conn.execute(
+                "UPDATE conversations SET last_read_ts = MAX(last_read_ts, ?1) WHERE thread_id = ?2",
+                params![v, thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("cache task failed: {e}"))?
+    }
+
+    /// Store the receipt state of one of our messages.
+    pub async fn set_receipt(&self, msg_id: &str, receipt: u8) -> Result<(), String> {
+        let (msg_id, v) = (msg_id.to_string(), receipt as i64);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            conn.execute("UPDATE messages SET receipt = ?1 WHERE msg_id = ?2", params![v, msg_id])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("cache task failed: {e}"))?
+    }
+
+    /// Store the reaction set of one message (replace: it is keyed to the
+    /// message and already contains everybody).
+    pub async fn set_reactions(&self, msg_id: &str, reactions_json: String) -> Result<(), String> {
+        let msg_id = msg_id.to_string();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            conn.execute("UPDATE messages SET reactions = ?1 WHERE msg_id = ?2", params![reactions_json, msg_id])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("cache task failed: {e}"))?
+    }
 }
 
 fn write_message(conn: &Connection, m: &StoredMessage) -> Result<(), rusqlite::Error> {
     conn.execute(
         "INSERT OR IGNORE INTO messages
-         (msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![m.msg_id, m.cli_msg_id, m.thread_id, m.sender_id, m.ts, m.is_self as i64, m.msg_type, m.raw, m.thread_type],
+         (msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type, receipt, reactions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            m.msg_id,
+            m.cli_msg_id,
+            m.thread_id,
+            m.sender_id,
+            m.ts,
+            m.is_self as i64,
+            m.msg_type,
+            m.raw,
+            m.thread_type,
+            m.receipt as i64,
+            m.reactions
+        ],
     )?;
     Ok(())
 }
@@ -237,6 +305,10 @@ fn row_message(row: &rusqlite::Row) -> rusqlite::Result<StoredMessage> {
         msg_type: row.get(6)?,
         raw: row.get(7)?,
         thread_type: row.get(8).unwrap_or(0),
+        receipt: row.get::<_, Option<i64>>(9)?.unwrap_or(0) as u8,
+        reactions: row
+            .get::<_, Option<String>>(10)?
+            .unwrap_or_else(|| "[]".to_string()),
     })
 }
 
@@ -276,6 +348,16 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
     }
     // Future migrations:
     // if version < 2 { ... }
+    if version < 2 {
+        // Unread cursor on conversations; per-message receipt state and
+        // reactions. ALTER ADD COLUMN with a constant default is safe.
+        conn.execute_batch(
+            "ALTER TABLE conversations ADD COLUMN last_read_ts INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN receipt INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    // if version < 3 { ... }
     if version != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -384,6 +466,42 @@ mod tests {
         db.put_message(&test_msg("0", 100, "friend1", 0)).await.expect("w2 (older)");
         let convs = db.load_conversations().await.expect("convs");
         assert_eq!(convs[0].last_ts, 500);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_reactions_and_read_cursor_survive_reopen() {
+        let path = temp_db("decor");
+        let db = Db::open(&path).expect("open");
+        db.put_message(&test_msg("1", 100, "friend1", 0)).await.expect("w1");
+        db.set_receipt("1", 2).await.expect("receipt");
+        db.set_reactions("1", r#"[{"u":"u1","i":"/-heart"},{"u":"u2","i":":>"}]"#.to_string())
+            .await.expect("reactions");
+        db.set_last_read("friend1", 100).await.expect("read cursor");
+
+        let reopened = Db::open(&path).expect("reopen");
+        let loaded = reopened.load_thread("friend1", 200).await.expect("thread");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].receipt, 2);
+        assert_eq!(loaded[0].reactions, r#"[{"u":"u1","i":"/-heart"},{"u":"u2","i":":>"}]"#);
+
+        let convs = reopened.load_conversations().await.expect("convs");
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].last_read_ts, 100);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn read_cursor_never_moves_back() {
+        let path = temp_db("decor-monotone");
+        let db = Db::open(&path).expect("open");
+        db.put_message(&test_msg("1", 100, "friend1", 0)).await.expect("w1");
+        db.set_last_read("friend1", 250).await.expect("cursor");
+        db.set_last_read("friend1", 120).await.expect("older cursor ignored");
+        let convs = db.load_conversations().await.expect("convs");
+        assert_eq!(convs[0].last_read_ts, 250);
+        // Receipt monotonicity is the model's job; the cache takes the value
+        // it is given (the UI only sends upgrades).
         let _ = std::fs::remove_file(&path);
     }
 

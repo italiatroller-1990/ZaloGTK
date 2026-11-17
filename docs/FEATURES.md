@@ -21,6 +21,24 @@ Implementation details and the current feature/limitation list. The
 - Single-click selection; double click and Enter also work.
 - Rows are updated in place when a preview changes; only a reorder triggers a
   full list rebuild.
+- Unread counters: incoming messages newer than the last-read cursor count up a
+  pill on the row; selecting the conversation marks it read (both in memory and
+  in the cache). Own messages never count.
+- Sidebar search: the search field filters conversations by name as you type.
+
+### Conversation view
+
+- Delivery receipts on own messages (sent `✓`, delivered `✓✓`, seen `✓✓`),
+  driven by the listener's `delivered`/`seen` events, kept monotone (never back
+  to sent) and persisted.
+- Reactions: right-click a message to react (the six Zalo panel icons plus
+  "Remove"). The server echo updates the state, so nothing is applied
+  optimistically. Reactions render as emoji pills with a per-icon count and are
+  persisted per message.
+- Attachments: photos, stickers and GIFs show their preview image; videos,
+  voice messages and files get a "Save" button that downloads them to
+  `~/Downloads` (or `$XDG_DOWNLOAD_DIR` / `./downloads`), with collision-safe
+  file naming and button feedback while the download runs.
 
 ### Message history
 
@@ -53,8 +71,10 @@ Implementation details and the current feature/limitation list. The
 - Schema version is tracked with `PRAGMA user_version`; migrations run in order
   on open, and a database from a newer build is never downgraded.
 - Conversations and messages are stored with stable ids, sender, thread,
-  timestamps, direction and the raw Zalo JSON (so messages restore losslessly
-  through zca-rs's own decoder), indexed by `(thread_id, ts)`.
+  timestamps, direction, delivery receipt, reaction set and the raw Zalo JSON
+  (so messages restore losslessly through zca-rs's own decoder), indexed by
+  `(thread_id, ts)`. The read cursor and the last activity time are stored per
+  conversation.
 - Writes are idempotent (`INSERT OR IGNORE`, primary-keyed) and batched in
   transactions. All SQL runs on blocking threads; the GTK main loop never waits
   for the disk.
@@ -102,7 +122,9 @@ Unit tests (no display needed) cover: chronological insert, out-of-order events,
 overlapping history pages, id-based and client-id-based deduplication, undo,
 per-conversation paging decisions (budget, exhaustion, failures, quiet pages,
 switching conversations during an in-flight request), reconnect policy bounds,
-SQLite round trips, idempotent writes, batch overlap, limits, thread isolation,
+receipt monotonicity, reaction add/replace/remove and removal no-ops, unread
+counting and mark-read, SQLite round trips (including receipts, reactions and
+the read cursor), idempotent writes, batch overlap, limits, thread isolation,
 cache deletion, migration reruns and never downgrading a newer database.
 
 ## Known limitations
@@ -110,10 +132,16 @@ cache deletion, migration reruns and never downgrading a newer database.
 - zca-rs has no per-conversation history API, so "load older messages of this
   conversation" spends global per-kind pages; conversations mostly inactive
   relative to other chats may need several scroll-ups to reach far back.
-- Attachments render as descriptions; photos/stickers/GIFs load their preview
-  images, videos/audio/files are placeholders.
-- Message reactions, seen/delivery receipts and mentions are not rendered yet.
-- No way to create new chats or groups from the app yet.
-- Group member information, typing indicators and unread counters are not shown.
+- Attachments open from a save-to-disk flow; there is no in-app viewer for
+  videos/audio/files, and the preview images only load while online.
+- Typing indicators cannot be supported: zca-rs does not decode the typing
+  frames of the listener connection.
+- Creating new chats from the app is limited to messaging existing friends and
+  groups; group creation has no zca-rs API at all.
+- Saved conversations show an approximate unread state (present-or-not) until
+  their messages restore from disk.
+- Group member information and message mentions are not rendered yet.
+- Read receipts require the listener to be connected; a reconnect gap can delay
+  them.
 - The engine is driven by community reverse-engineering of the Zalo Web protocol
   and may stop working when Zalo changes it.

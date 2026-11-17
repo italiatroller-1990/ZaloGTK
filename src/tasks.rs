@@ -7,7 +7,7 @@ use std::time::Duration;
 use zca_rust::{Client, Credentials, Event, ListenOptions, QrEvent, ReconnectPolicy, ThreadType};
 
 use crate::event::UiEvent;
-use crate::store::credentials_path;
+use crate::store::{credentials_path, downloads_dir};
 
 /// How long the listener waits after its reconnect budget runs out before it
 /// opens one fresh connection (which re-arms the bounded retry budget).
@@ -165,6 +165,18 @@ async fn listener_supervisor(
                 Event::Message(m) | Event::GroupMessage(m) => UiEvent::Message(Box::new(m)),
                 Event::History { thread_type, messages } => UiEvent::History { thread_type, messages },
                 Event::Undo(u) => UiEvent::Undo { thread_id: u.thread_id, msg_id: u.msg_id },
+                Event::Delivered(d) => UiEvent::Delivered { thread_id: d.thread_id, msg_id: d.msg_id },
+                Event::Seen(s) => UiEvent::Seen { thread_id: s.thread_id, msg_ids: s.msg_ids },
+                Event::Reaction(r) => UiEvent::Reaction {
+                    thread_id: r.thread_id,
+                    msg_id: r.msg_id,
+                    user_id: r.user_id,
+                    // None (taken back) arrives as ReactionIcon::None.
+                    icon_code: match r.icon {
+                        zca_rust::ReactionIcon::None => None,
+                        other => Some(other.code().to_string()),
+                    },
+                },
                 Event::Disconnected { reason } => UiEvent::Notice { text: format!("Disconnected: {reason}") },
                 Event::Reconnecting { attempt, .. } => UiEvent::Reconnecting { attempt },
                 Event::Stopped { reason } => {
@@ -235,6 +247,54 @@ pub async fn fetch_image(client: reqwest::Client, url: String, msg_id: String, t
 
     if let Ok(bytes) = result {
         let _ = tx.unbounded_send(UiEvent::ImageLoaded { msg_id, bytes });
+    }
+}
+
+/// Save an attachment (file / video / audio) into the user's download
+/// folder. The database is not involved: zca-rs gives the direct URL.
+pub async fn save_attachment(
+    client: reqwest::Client,
+    url: String,
+    msg_id: String,
+    filename: String,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
+    let result: Result<std::path::PathBuf, String> = async {
+        let dir = downloads_dir();
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+        // Keep the filename recognisable; only replace path-hostile parts.
+        let safe: String = filename
+            .chars()
+            .map(|c| if matches!(c, '/' | '\\' | '\0' | ':') { '_' } else { c })
+            .collect();
+        let mut path = dir.join(if safe.is_empty() { "attachment".to_string() } else { safe });
+        // Never overwrite: number duplicate downloads.
+        let stem = path.file_stem().map(|s| s.to_os_string());
+        let ext = path.extension().map(|s| s.to_os_string());
+        let mut n = 1u32;
+        while tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            let mut name = stem.clone().unwrap_or_else(|| "attachment".into());
+            name.push(format!(" ({n})"));
+            if let Some(ext) = &ext {
+                name.push(".");
+                name.push(ext);
+            }
+            path.set_file_name(name);
+            n += 1;
+        }
+        let bytes = client.get(&url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
+        tokio::fs::write(&path, &bytes).await.map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+    .await;
+
+    match result {
+        Ok(path) => {
+            let _ = tx.unbounded_send(UiEvent::FileSaved { msg_id, path: path.to_string_lossy().into_owned() });
+        }
+        Err(reason) => {
+            let _ = tx.unbounded_send(UiEvent::FileSaveFailed { msg_id, reason });
+        }
     }
 }
 

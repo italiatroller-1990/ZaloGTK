@@ -20,3 +20,14 @@ pub fn credentials_path() -> PathBuf {
 pub fn db_path() -> PathBuf {
     data_dir().join("messages.db")
 }
+
+/// Where attachments are saved (XDG download dir, fallback ~/Downloads).
+pub fn downloads_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("Downloads");
+    }
+    PathBuf::from("downloads")
+}

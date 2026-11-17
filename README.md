@@ -45,6 +45,10 @@ Early development. Working today:
 - Realtime messages over the zca-rs websocket listener with bounded exponential
   reconnection (2 s … 60 s, 8 tries per connection, cooldown restart), deduplicated
   against history pages and the cache
+- Unread counters and a sidebar search filter
+- Delivery/read receipts on sent messages, message reactions (right-click picker),
+  saved with the cache
+- Attachment downloads for videos, voice messages and files to `~/Downloads`
 - Loading / empty / failure states, incremental row reuse, sending text messages
 
 See [docs/FEATURES.md](docs/FEATURES.md) for details and current limitations.

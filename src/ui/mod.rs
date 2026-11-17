@@ -9,13 +9,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk4::prelude::*;
-use gtk4::{glib, Align, Adjustment, Label, ListBoxRow, Orientation, Picture, Stack, Widget};
-use zca_rust::{Client, ThreadType, ZaloMessage};
+use gtk4::{glib, Align, Adjustment, Button, Label, ListBoxRow, Orientation, Picture, Stack, Widget};
+use zca_rust::{Client, ReactionIcon, ThreadType, ZaloMessage};
 
 use crate::db::{self, Db, StoredMessage};
 use crate::event::UiEvent;
 use crate::history::HistoryStore;
-use crate::model::Thread;
+use crate::model::{ReactionEntry, Receipt, Thread};
 use crate::tasks;
 use login::LoginUi;
 use mainwin::{Conversation, DisplayNames, MainUi};
@@ -28,6 +28,15 @@ const SCROLL_TOP_PX: f64 = 30.0;
 const AUTO_OPEN_PAGES: u32 = 3;
 /// How many cached messages a conversation restores from disk.
 const CACHE_RESTORE_LIMIT: u32 = 200;
+/// The reaction panel, as shown in the picker: (zca-rs `rIcon` code, emoji).
+const REACTION_PANEL: [(&str, &str); 6] = [
+    ("/-heart", "❤️"),
+    ("/-strong", "👍"),
+    (":>", "😆"),
+    (":o", "😮"),
+    (":-((", "😭"),
+    (":-h", "😡"),
+];
 
 pub struct AppState {
     app: gtk4::Application,
@@ -41,16 +50,20 @@ pub struct AppState {
     groups: DisplayNames,
     convs: Vec<Conversation>,
     threads: HashMap<String, Thread>,
-    /// Cached conversation metadata (last activity) for threads whose messages
-    /// are still on disk only.
-    cached_meta: HashMap<String, (ThreadType, i64)>,
+    /// Cached conversation metadata (last activity, read cursor) for threads
+    /// whose messages are still on disk only.
+    cached_meta: HashMap<String, (ThreadType, i64, i64)>,
     /// Threads whose disk restore is running.
     cache_loading: HashSet<String>,
     selected: Option<String>,
+    /// Sidebar filter text (lowercased, empty = everything).
+    search: String,
     image_client: reqwest::Client,
     image_requests: HashSet<String>,
     /// Picture widgets of the currently displayed chat, by msg id.
     image_rows: HashMap<String, Vec<Picture>>,
+    /// "Save" buttons of the currently displayed chat, by msg id.
+    save_buttons: HashMap<String, Button>,
 
     // ---- history paging (zca-rs history() is global per thread type) ----
     /// One global page request per thread type at a time, per-conversation
@@ -71,6 +84,9 @@ pub struct AppState {
     chat_selected: Option<String>,
     /// Message ids already rendered, in display order.
     chat_rendered: Vec<String>,
+    /// Decoration signature (receipts + reactions) of the rendered rows;
+    /// a change forces a re-render of those decorations.
+    chat_sig: u64,
     /// True while the sidebar is being rebuilt (programmatic selection changes).
     suppress_selection: bool,
 }
@@ -98,15 +114,18 @@ impl AppState {
             cached_meta: HashMap::new(),
             cache_loading: HashSet::new(),
             selected: None,
+            search: String::new(),
             image_client: reqwest::Client::new(),
             image_requests: HashSet::new(),
             image_rows: HashMap::new(),
+            save_buttons: HashMap::new(),
             history: HistoryStore::default(),
             history_cursor: HashMap::new(),
             db: db.map(Arc::new),
             shutdown_tx: shutdown,
             chat_selected: None,
             chat_rendered: Vec::new(),
+            chat_sig: 0,
             suppress_selection: false,
         }
     }
@@ -176,6 +195,26 @@ impl AppState {
             UiEvent::HistoryFailed { thread_type } => st.apply_history_failed(thread_type),
             UiEvent::Message(m) => st.ingest(*m, true),
             UiEvent::Undo { thread_id, msg_id } => st.apply_undo(&thread_id, msg_id),
+            UiEvent::Delivered { thread_id, msg_id } => st.apply_receipt(&thread_id, &[msg_id], Receipt::Delivered),
+            UiEvent::Seen { thread_id, msg_ids }
+                if !st.own_uid.is_empty() => st.apply_receipt(&thread_id, &msg_ids, Receipt::Seen),
+            UiEvent::Seen { .. } => {}
+            UiEvent::Reaction { thread_id, msg_id, user_id, icon_code } => {
+                st.apply_reaction_event(&thread_id, &msg_id, &user_id, icon_code)
+            }
+            UiEvent::FileSaved { msg_id, path } => {
+                if let Some(b) = st.save_buttons.get(&msg_id) {
+                    b.set_label("Saved");
+                    b.set_sensitive(false);
+                }
+                st.set_status(&format!("Saved to {path}"));
+            }
+            UiEvent::FileSaveFailed { msg_id, reason } => {
+                if let Some(b) = st.save_buttons.get(&msg_id) {
+                    b.set_sensitive(true);
+                }
+                st.set_status(&format!("Could not save attachment (msg {msg_id}): {reason}"));
+            }
             UiEvent::Connected => st.set_status("Connected"),
             UiEvent::Reconnecting { attempt } => st.set_status(&format!("Reconnecting… (attempt {attempt})")),
             UiEvent::ListenerStopped { reason } => {
@@ -223,6 +262,7 @@ impl AppState {
     /// updates exactly the UI pieces that changed.
     fn ingest(&mut self, m: ZaloMessage, persist: bool) {
         let tid = m.thread_id.clone();
+        let selected = self.selected.as_deref() == Some(tid.as_str());
         let for_db = if persist { Some(StoredMessage::from_message(&m)) } else { None };
 
         let is_new = {
@@ -231,6 +271,10 @@ impl AppState {
         };
         if !is_new {
             return;
+        }
+        if selected {
+            // The open conversation is being read; the unread cursor follows.
+            self.mark_read(&tid);
         }
         if let Some(row) = for_db {
             if let Some(db) = self.db.clone() {
@@ -245,7 +289,83 @@ impl AppState {
             }
         }
         self.update_conv_row(&tid);
-        if self.selected.as_deref() == Some(tid.as_str()) {
+        if selected {
+            self.refresh_chat();
+        }
+    }
+
+    /// Mark the conversation as read up to its newest message (and persist
+    /// the cursor).
+    fn mark_read(&mut self, tid: &str) {
+        let ts = self.threads.get_mut(tid).map(|t| t.mark_read()).unwrap_or(0);
+        if let Some(db) = self.db.clone() {
+            let tx = self.tx.clone();
+            let tid = tid.to_string();
+            self.rt.spawn(async move {
+                if let Err(e) = db.set_last_read(&tid, ts).await {
+                    let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Cache write failed: {e}") });
+                }
+            });
+        }
+    }
+
+    fn apply_receipt(&mut self, tid: &str, msg_ids: &[String], receipt: Receipt) {
+        let changed: Vec<String> = {
+            let Some(t) = self.threads.get_mut(tid) else { return };
+            msg_ids
+                .iter()
+                .filter(|id| t.is_own(id) && t.set_receipt(id, receipt))
+                .cloned()
+                .collect()
+        };
+        if changed.is_empty() {
+            return;
+        }
+        if let Some(db) = self.db.clone() {
+            for msg_id in &changed {
+                let db = db.clone();
+                let tx = self.tx.clone();
+                let msg_id = msg_id.clone();
+                self.rt.spawn(async move {
+                    if let Err(e) = db.set_receipt(&msg_id, receipt.code()).await {
+                        let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Cache write failed: {e}") });
+                    }
+                });
+            }
+        }
+        if self.selected.as_deref() == Some(tid) {
+            self.refresh_chat(); // deco signature changed
+        }
+    }
+
+    fn apply_reaction_event(&mut self, tid: &str, msg_id: &str, user_id: &str, icon_code: Option<String>) {
+        let changed = self
+            .threads
+            .get_mut(tid)
+            .map(|t| t.apply_reaction(msg_id, user_id, icon_code.as_deref()))
+            .unwrap_or(false);
+        if !changed {
+            return;
+        }
+        if self.db.is_some() {
+            if let Some(t) = self.threads.get(tid) {
+                if !t.contains_msg(msg_id) {
+                    return; // unknown message: nothing cached to update
+                }
+                if let Some(db) = self.db.clone() {
+                    let db = db.clone();
+                    let tx = self.tx.clone();
+                    let msg_id = msg_id.to_string();
+                    let json = serde_json::to_string(&t.reactions_json(&msg_id)).unwrap_or_else(|_| "[]".into());
+                    self.rt.spawn(async move {
+                        if let Err(e) = db.set_reactions(&msg_id, json).await {
+                            let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Cache write failed: {e}") });
+                        }
+                    });
+                }
+            }
+        }
+        if self.selected.as_deref() == Some(tid) {
             self.refresh_chat();
         }
     }
@@ -387,16 +507,21 @@ impl AppState {
     // ================= local cache =================
 
     /// Cached conversations at startup: show them in the sidebar immediately.
-    fn apply_cached_conversations(&mut self, convs: Vec<(String, u8, i64)>) {
-        for (tid, code, last_ts) in convs {
-            if last_ts <= 0 {
+    fn apply_cached_conversations(&mut self, convs: Vec<db::StoredConversation>) {
+        for c in convs {
+            if c.last_ts <= 0 {
                 continue;
             }
-            let tt = db::thread_type_from_code(code);
-            let entry = self.threads.entry(tid.clone()).or_insert_with(|| Thread::new(tt));
+            let tt = db::thread_type_from_code(c.thread_type);
+            let entry = self.threads.entry(c.thread_id.clone()).or_insert_with(|| Thread::new(tt));
             // A thread that already has live messages keeps them; only
-            // remember the cached activity time for ordering.
-            self.cached_meta.insert(tid, (tt, last_ts.max(entry.messages.last().map(|m| m.ts).unwrap_or(0))));
+            // remember the cached activity time / read cursor for ordering.
+            let live_last = entry.messages.last().map(|m| m.ts).unwrap_or(0);
+            if entry.last_read_ts < c.last_read_ts {
+                entry.last_read_ts = c.last_read_ts;
+            }
+            self.cached_meta
+                .insert(c.thread_id, (tt, c.last_ts.max(live_last), entry.last_read_ts));
         }
         self.rebuild_sidebar();
         if let Some(sel) = self.selected.clone() {
@@ -433,13 +558,29 @@ impl AppState {
 
     /// Cached messages for one conversation arrived; merge them through the
     /// same ingest path as everything else (duplicates against history pages
-    /// or live messages are dropped there).
+    /// or live messages are dropped there), then restore their decorations.
     fn apply_cached_messages(&mut self, tid: &str, rows: Vec<StoredMessage>) {
         self.cache_loading.remove(tid);
         let own_uid = self.own_uid.clone();
-        for row in rows {
-            if let Some(m) = row.into_message(&own_uid) {
+        for row in &rows {
+            if let Some(m) = row.clone().into_message(&own_uid) {
                 self.ingest(m, false);
+            }
+            let Some(t) = self.threads.get_mut(tid) else { continue };
+            // Receipts and reactions live parallel to the message list.
+            if row.is_self {
+                t.set_receipt(&row.msg_id, Receipt::from_code(row.receipt));
+            }
+            if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&row.reactions) {
+                for r in list {
+                    let (Some(user), Some(icon)) = (
+                        r.get("u").and_then(|v| v.as_str()),
+                        r.get("i").and_then(|v| v.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    t.apply_reaction(&row.msg_id, user, Some(icon));
+                }
             }
         }
         if let Some(t) = self.threads.get_mut(tid) {
@@ -507,10 +648,11 @@ impl AppState {
                         last_ts: last.ts,
                         preview: preview_text(&last.content, last.is_self),
                         is_self: last.is_self,
+                        unread: t.unread_count(),
                     });
                 }
                 // Cached but not yet restored conversation.
-                if let Some((tt, last_ts)) = self.cached_meta.get(tid) {
+                if let Some((tt, last_ts, last_read)) = self.cached_meta.get(tid) {
                     return Some(Conversation {
                         thread_id: tid.clone(),
                         thread_type: *tt,
@@ -518,6 +660,9 @@ impl AppState {
                         last_ts: *last_ts,
                         preview: String::new(),
                         is_self: false,
+                        // Nothing restored yet: messages since the last read
+                        // cursor are, conservatively, unread.
+                        unread: (*last_ts > *last_read).then(|| 1).unwrap_or(0),
                     });
                 }
                 None
@@ -535,6 +680,7 @@ impl AppState {
                     last_ts: 0,
                     preview: String::new(),
                     is_self: false,
+                    unread: 0,
                 });
             }
         }
@@ -547,8 +693,14 @@ impl AppState {
                     last_ts: 0,
                     preview: String::new(),
                     is_self: false,
+                    unread: 0,
                 });
             }
+        }
+
+        // Sidebar search: keep name matches (or everything when empty).
+        if !self.search.is_empty() {
+            convs.retain(|c| c.name.to_lowercase().contains(&self.search));
         }
 
         self.convs = convs;
@@ -588,6 +740,7 @@ impl AppState {
         if let Some(t) = self.threads.get_mut(tid) {
             t.history.reset_retries();
         }
+        self.mark_read(tid);
 
         self.selected = Some(tid.to_string());
         self.chat_selected = None; // force a full render for the new conversation
@@ -623,17 +776,21 @@ impl AppState {
         let Some(selected) = self.selected.clone() else {
             self.chat_selected = None;
             self.chat_rendered.clear();
+            self.chat_sig = 0;
+            self.save_buttons.clear();
             show_page(&stack, "empty");
             return;
         };
         let Some(t) = self.threads.get(&selected) else {
             self.chat_selected = None;
             self.chat_rendered.clear();
+            self.chat_sig = 0;
+            self.save_buttons.clear();
             show_page(&stack, "empty");
             return;
         };
         let ttype = t.thread_type;
-        let own_uid = self.own_uid.clone();
+        let client = self.client.clone();
         title.set_text(&self.name_of(&selected, ttype, ""));
 
         if t.messages.is_empty() {
@@ -647,6 +804,8 @@ impl AppState {
                     && t.history.pages == 0;
             self.chat_selected = None;
             self.chat_rendered.clear();
+            self.chat_sig = 0;
+            self.save_buttons.clear();
             if self.cache_loading.contains(&selected) || type_state.inflight_for.is_some() || initial_page_pending {
                 show_page(&stack, "loading");
             } else {
@@ -659,23 +818,40 @@ impl AppState {
         let rendered: HashSet<&str> = self.chat_rendered.iter().map(String::as_str).collect();
         let same_chat = self.chat_selected.as_deref() == Some(selected.as_str());
 
-        // Only scroll down when the view already is at the bottom; a
-        // freshly selected conversation always opens at the newest message.
-        let vadj = scroll.vadjustment();
-        let at_bottom = !same_chat
-            || self.chat_rendered.is_empty()
-            || vadj.value() + (vadj.page_size() * 0.5).max(200.0) >= vadj.upper();
+        // Signature of the decorations (receipts + reactions) of the rendered
+        // rows; a mismatch forces a re-render even when no message changed.
+        let deco_sig = |t: &Thread, ids: &[String]| -> u64 {
+            ids.iter()
+                .map(|id| {
+                    let mut acc = t.receipt_of(id).code() as u64;
+                    for re in t.reactions_of(id) {
+                        let icon = re.icon.bytes().fold(re.user_id.len() as u64, |h, b| {
+                            h.wrapping_mul(31).wrapping_add(b as u64)
+                        });
+                        acc = acc.wrapping_mul(1_000_003).wrapping_add(icon);
+                    }
+                    acc
+                })
+                .fold(ids.len() as u64, |a, b| a.wrapping_mul(13_154_239).wrapping_add(b))
+        };
 
         // Unrendered messages must be a suffix for a pure append; otherwise
         // (history filled older messages, or Undo removed one) re-render.
         let current_ids: HashSet<&str> = t.messages.iter().map(|m| m.msg_id.as_str()).collect();
         let needs_full = !same_chat
             || self.chat_rendered.iter().any(|id| !current_ids.contains(id.as_str()))
+            || deco_sig(t, &self.chat_rendered) != self.chat_sig
             || match t.messages.iter().position(|msg| !rendered.contains(msg.msg_id.as_str())) {
                 Some(idx) => self.chat_rendered.len() != t.messages.len() - idx,
                 None => false,
             };
 
+        // Only scroll down when the view already is at the bottom; a
+        // freshly selected conversation always opens at the newest message.
+        let vadj = scroll.vadjustment();
+        let at_bottom = !same_chat
+            || self.chat_rendered.is_empty()
+            || vadj.value() + (vadj.page_size() * 0.5).max(200.0) >= vadj.upper();
         // Prepending older messages: remember where the viewport was so the
         // same messages stay in view after the list grows at the top.
         let scroll_restore = if needs_full && same_chat && !self.chat_rendered.is_empty() {
@@ -687,13 +863,23 @@ impl AppState {
         if needs_full {
             MainUi::clear_rows(&list);
             self.image_rows.clear();
+            self.save_buttons.clear();
             self.chat_rendered.clear();
         }
 
+        let ctx = RowCtx {
+            thread_id: &selected,
+            thread_type: ttype,
+            client: client.clone(),
+            rt: self.rt.clone(),
+            tx: self.tx.clone(),
+        };
         let mut appended = false;
+        let mut saves: Vec<SaveTarget> = Vec::new();
         let rendered_now: HashSet<String> = self.chat_rendered.iter().cloned().collect();
         for m in t.messages.iter().filter(|m| !rendered_now.contains(m.msg_id.as_str())) {
-            let (row, images) = message_row(m, &own_uid);
+            let deco = RowDeco { receipt: t.receipt_of(&m.msg_id), reactions: t.reactions_of(&m.msg_id).to_vec() };
+            let (row, images, row_saves) = message_row(m, deco, &ctx);
             list.append(&row);
             self.chat_rendered.push(m.msg_id.clone());
             for (pic, url) in images {
@@ -704,9 +890,34 @@ impl AppState {
                 }
                 self.image_rows.entry(m.msg_id.clone()).or_default().push(pic);
             }
+            saves.extend(row_saves);
             appended = true;
         }
-        self.chat_selected = Some(selected);
+        self.chat_selected = Some(selected.clone());
+        self.chat_sig = {
+            let t = self.threads.get(&selected).expect("thread kept alive across render");
+            deco_sig(t, &self.chat_rendered)
+        };
+
+        // Wire the "Save" buttons of downloadable attachments up now that the
+        // rows exist; the button feedback arrives via FileSaved events.
+        for s in saves {
+            self.save_buttons.insert(s.msg_id.clone(), s.button.clone());
+            let image_client = self.image_client.clone();
+            let tx = self.tx.clone();
+            let rt = self.rt.clone();
+            s.button.connect_clicked(move |btn| {
+                btn.set_sensitive(false);
+                // Clones, not moves: the button may be clicked repeatedly
+                // while a request slowly finishes (or after it failed).
+                let image_client = image_client.clone();
+                let tx = tx.clone();
+                let url = s.url.clone();
+                let msg_id = s.msg_id.clone();
+                let filename = s.filename.clone();
+                rt.spawn(tasks::save_attachment(image_client, url, msg_id, filename, tx));
+            });
+        }
 
         if let Some((old_value, old_upper)) = scroll_restore {
             // Keep the viewport on the messages the user was reading.
@@ -747,6 +958,7 @@ impl AppState {
         self.convs[pos].last_ts = last_ts;
         self.convs[pos].preview = preview;
         self.convs[pos].is_self = is_self;
+        self.convs[pos].unread = t.unread_count();
 
         // Sorted position after the update; rebuild when the row moved.
         let mut ordered: Vec<&Conversation> = self.convs.iter().collect();
@@ -846,9 +1058,7 @@ fn on_ready(me: &Rc<RefCell<AppState>>, client: Client, uid: String) {
         me.borrow().rt.spawn(async move {
             match db.load_conversations().await {
                 Ok(convs) => {
-                    let _ = tx.unbounded_send(UiEvent::CacheConversations {
-                        convs: convs.into_iter().map(|c| (c.thread_id, c.thread_type, c.last_ts)).collect(),
-                    });
+                    let _ = tx.unbounded_send(UiEvent::CacheConversations { convs });
                 }
                 Err(e) => {
                     let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Cache read failed: {e}") });
@@ -859,10 +1069,10 @@ fn on_ready(me: &Rc<RefCell<AppState>>, client: Client, uid: String) {
 }
 
 fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
-    let (conv_list, entry, send, message_scroll) = {
+    let (conv_list, entry, send, message_scroll, search) = {
         let s = me.borrow();
         let m = s.main.as_ref().expect("main window ready");
-        (m.conversations.clone(), m.entry.clone(), m.send.clone(), m.message_scroll.clone())
+        (m.conversations.clone(), m.entry.clone(), m.send.clone(), m.message_scroll.clone(), m.search.clone())
     };
 
     let handle_row = |me: &Rc<RefCell<AppState>>, row: &ListBoxRow| {
@@ -901,6 +1111,16 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
 
     let me_send = me.clone();
     send.connect_clicked(move |_| AppState::send_current(&me_send));
+
+    // Sidebar search filters the conversation list as you type.
+    let me_search = me.clone();
+    search.connect_search_changed(move |s| {
+        let mut st = me_search.borrow_mut();
+        st.search = s.text().to_lowercase();
+        st.rebuild_sidebar();
+        // Being filtered away while looking at a conversation changes nothing
+        // about it; the chat view is left as it is.
+    });
 }
 
 fn conv_row(conv: &Conversation) -> ListBoxRow {
@@ -924,7 +1144,14 @@ fn conv_row_content(conv: &Conversation) -> gtk4::Box {
 
     let head = gtk4::Box::new(Orientation::Horizontal, 6);
     head.append(&name);
-    head.append(&time);
+    if conv.unread > 0 {
+        let pill = Label::new(Some(&conv.unread.to_string())); // counter can exceed 99; the pill stays small anyway
+        pill.set_valign(gtk4::Align::Center);
+        pill.add_css_class("unread-pill");
+        head.append(&pill);
+    } else {
+        head.append(&time);
+    }
 
     let root = gtk4::Box::new(Orientation::Vertical, 2);
     root.set_margin_top(6);
@@ -942,9 +1169,34 @@ fn conv_row_content(conv: &Conversation) -> gtk4::Box {
     root
 }
 
-/// Build one message row; returns image targets to download: (picture, url).
-fn message_row(m: &ZaloMessage, _own_uid: &str) -> (Widget, Vec<(Picture, String)>) {
+/// Decoration for one row: delivery receipt and reactions.
+struct RowDeco {
+    receipt: Receipt,
+    reactions: Vec<ReactionEntry>,
+}
+
+/// What a row needs to build its action popovers (right-click reactions).
+struct RowCtx<'a> {
+    thread_id: &'a str,
+    thread_type: ThreadType,
+    client: Option<Client>,
+    rt: tokio::runtime::Handle,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+}
+
+/// A downloadable attachment button waiting to be wired to the save task.
+struct SaveTarget {
+    msg_id: String,
+    url: String,
+    filename: String,
+    button: Button,
+}
+
+/// Build one message row; returns image targets to download: (picture, url),
+/// and attachment buttons to wire: (msg id, url, filename, button).
+fn message_row(m: &ZaloMessage, deco: RowDeco, ctx: &RowCtx) -> (Widget, Vec<(Picture, String)>, Vec<SaveTarget>) {
     let mut images: Vec<(Picture, String)> = Vec::new();
+    let mut saves: Vec<SaveTarget> = Vec::new();
 
     let content = gtk4::Box::new(Orientation::Vertical, 4);
     match &m.content {
@@ -975,13 +1227,43 @@ fn message_row(m: &ZaloMessage, _own_uid: &str) -> (Widget, Vec<(Picture, String
                     content.append(&message_label("[Photo]"));
                 }
             }
-            zca_rust::AttachmentKind::Video => content.append(&message_label("[Video]")),
-            zca_rust::AttachmentKind::Audio => content.append(&message_label("[Voice message]")),
-            zca_rust::AttachmentKind::File => {
-                let name = a.card.title.as_deref().unwrap_or("File");
-                content.append(&message_label(&format!("[File] {name}")));
+            zca_rust::AttachmentKind::Video => {
+                let name = a.card.title.clone().unwrap_or_else(|| "video".into());
+                if let Some(save) = save_button(m.msg_id.clone(), "[Video]", name, a.card.href.clone()) {
+                    content.append(&save.button);
+                    saves.push(save);
+                } else {
+                    content.append(&message_label("[Video]"));
+                }
             }
-            _ => content.append(&message_label("[Attachment]")),
+            zca_rust::AttachmentKind::Audio => {
+                let name = a.card.title.clone().unwrap_or_else(|| "voice".into());
+                if let Some(save) = save_button(m.msg_id.clone(), "Voice message", name, a.card.href.clone()) {
+                    content.append(&save.button);
+                    saves.push(save);
+                } else {
+                    content.append(&message_label("[Voice message]"));
+                }
+            }
+            zca_rust::AttachmentKind::File => {
+                let name = a.card.title.clone().unwrap_or_else(|| "file".into());
+                let label = format!("[File] {name}");
+                if let Some(save) = save_button(m.msg_id.clone(), &label, name, a.card.href.clone()) {
+                    content.append(&save.button);
+                    saves.push(save);
+                } else {
+                    content.append(&message_label(&label));
+                }
+            }
+            _ => {
+                if let Some(save) = save_button(m.msg_id.clone(), "[Attachment]", "attachment".into(), a.card.href.clone())
+                {
+                    content.append(&save.button);
+                    saves.push(save);
+                } else {
+                    content.append(&message_label("[Attachment]"));
+                }
+            }
         },
         zca_rust::Content::Link(card) => {
             let title = card.title.as_deref().unwrap_or("Link");
@@ -1014,7 +1296,13 @@ fn message_row(m: &ZaloMessage, _own_uid: &str) -> (Widget, Vec<(Picture, String
     } else {
         m.d_name.clone()
     };
-    let meta = Label::new(Some(&format!("{sender} · {}", time_str(m.ts))));
+    // Receipt ticks go on own messages: "You · 12:30 ✓✓".
+    let meta_text = if m.is_self {
+        format!("{sender} · {} {}", time_str(m.ts), deco.receipt.marks())
+    } else {
+        format!("{sender} · {}", time_str(m.ts))
+    };
+    let meta = Label::new(Some(&meta_text));
     meta.set_halign(if m.is_self { Align::End } else { Align::Start });
     meta.add_css_class("caption");
 
@@ -1027,7 +1315,128 @@ fn message_row(m: &ZaloMessage, _own_uid: &str) -> (Widget, Vec<(Picture, String
     root.append(&meta);
     root.append(&bubble);
 
-    (root.upcast(), images)
+    // Reaction summary: one pill per icon with the number of people.
+    if !deco.reactions.is_empty() {
+        let mut icons: Vec<(String, String, usize)> = Vec::new(); // (icon code, emoji, count)
+        let emoji = |code: &str| {
+            REACTION_PANEL
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map(|(_, e)| e.to_string())
+                .unwrap_or_else(|| code.to_string())
+        };
+        for re in &deco.reactions {
+            match icons.iter_mut().find(|(c, _, _)| *c == re.icon) {
+                Some((_, _, n)) => *n += 1,
+                None => icons.push((re.icon.clone(), emoji(&re.icon), 1)),
+            }
+        }
+        let pills = gtk4::Box::new(Orientation::Horizontal, 4);
+        pills.set_halign(if m.is_self { Align::End } else { Align::Start });
+        pills.set_margin_start(10);
+        pills.set_margin_end(10);
+        for (_, emoji, count) in icons {
+            let text = if count > 1 { format!("{emoji} {count}") } else { emoji };
+            let pill = Label::new(Some(&text));
+            pill.add_css_class("reaction-pill");
+            pills.append(&pill);
+        }
+        root.append(&pills);
+    }
+
+    // Right-click opens the reaction picker (when we have a client). The
+    // picker lives as long as the row: it is parented to it and dies with it.
+    if let Some(client) = ctx.client.clone() {
+        let picker = reaction_picker(ctx, &m.msg_id, &m.cli_msg_id, client);
+        picker.set_parent(&root);
+        let gesture = gtk4::GestureClick::new();
+        gesture.set_button(3);
+        let p = picker.clone();
+        gesture.connect_released(move |_, _, _, _| {
+            p.popup();
+        });
+        root.add_controller(gesture);
+    }
+
+    (root.upcast(), images, saves)
+}
+
+/// The right-click reaction picker: the six panel icons plus "Remove".
+fn reaction_picker(ctx: &RowCtx, msg_id: &str, cli_msg_id: &str, client: Client) -> gtk4::Popover {
+    let pop = gtk4::Popover::new();
+    pop.set_autohide(true);
+    let row = gtk4::Box::new(Orientation::Horizontal, 2);
+    let client_panel = client.clone();
+    for (code, emoji) in REACTION_PANEL {
+        let label = Button::new();
+        label.set_label(emoji);
+        label.add_css_class("flat");
+        label.add_css_class("reaction-btn");
+        let tid = ctx.thread_id.to_string();
+        let ttype = ctx.thread_type;
+        let msg = msg_id.to_string();
+        let cli = cli_msg_id.to_string();
+        let tx = ctx.tx.clone();
+        let rt = ctx.rt.clone();
+        let client = client_panel.clone();
+        label.connect_clicked(move |_| {
+            // Clones: the button may be clicked repeatedly.
+            let (client, tid, msg, cli, tx) =
+                (client.clone(), tid.clone(), msg.clone(), cli.clone(), tx.clone());
+            let icon = ReactionIcon::from_code(code);
+            rt.spawn(async move {
+                send_reaction(&client, &tid, ttype, &msg, &cli, &icon, tx).await;
+            });
+        });
+        row.append(&label);
+    }
+    let remove = Button::new();
+    remove.set_label("Remove");
+    remove.add_css_class("flat");
+    let tid = ctx.thread_id.to_string();
+    let ttype = ctx.thread_type;
+    let msg = msg_id.to_string();
+    let cli = cli_msg_id.to_string();
+    let tx = ctx.tx.clone();
+    let rt = ctx.rt.clone();
+    remove.connect_clicked(move |_| {
+        let (client, tid, msg, cli, tx) = (client.clone(), tid.clone(), msg.clone(), cli.clone(), tx.clone());
+        rt.spawn(async move {
+            send_reaction(&client, &tid, ttype, &msg, &cli, &ReactionIcon::None, tx).await;
+        });
+    });
+    row.append(&remove);
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_child(Some(&row));
+    pop.set_child(Some(&scroll));
+    pop
+}
+
+/// Send one reaction over zca-rs and report failures back to the UI. The
+/// server confirmation arrives as an event and applies the change locally.
+async fn send_reaction(
+    client: &Client,
+    tid: &str,
+    ttype: ThreadType,
+    msg_id: &str,
+    cli_msg_id: &str,
+    icon: &ReactionIcon,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
+    if let Err(e) = client.add_reaction(tid, ttype, msg_id, cli_msg_id, icon).await {
+        let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Reaction failed: {e}") });
+    }
+}
+
+/// A "Save" button for an attachment with a download URL; `label` is the
+/// button text (e.g. "[File] report.pdf"), `filename` the download name.
+fn save_button(msg_id: String, label: impl AsRef<str>, filename: String, href: Option<String>) -> Option<SaveTarget> {
+    let url = href?;
+    let button = Button::new();
+    button.set_label(label.as_ref());
+    button.add_css_class("flat");
+    button.add_css_class("save-btn");
+    Some(SaveTarget { msg_id, url, filename, button })
 }
 
 fn message_label(text: &str) -> Label {
@@ -1100,6 +1509,27 @@ pub fn load_css() {
             background-color: mix(@accent_bg_color, @window_bg_color, 0.55);
         }
         .caption {
+            font-size: smaller;
+        }
+        .unread-pill {
+            padding: 1px 8px;
+            border-radius: 10px;
+            background-color: @accent_bg_color;
+            color: @accent_fg_color;
+            font-size: smaller;
+            font-weight: bold;
+        }
+        .reaction-pill {
+            padding: 1px 8px;
+            border-radius: 10px;
+            background-color: mix(@window_bg_color, @theme_fg_color, 0.12);
+            font-size: smaller;
+        }
+        .reaction-btn {
+            font-size: x-large;
+            padding: 2px 6px;
+        }
+        .save-btn {
             font-size: smaller;
         }
         ",

@@ -8,6 +8,7 @@ use zca_rust::ThreadType;
 
 pub struct MainUi {
     pub conversations: ListBox,
+    pub search: gtk4::SearchEntry,
     pub stack: Stack,
     pub chat_title: Label,
     pub messages: ListBox,
@@ -43,12 +44,21 @@ impl MainUi {
         sidebar_label.add_css_class("heading");
         sidebar_label.set_halign(Align::Start);
         sidebar_label.set_margin_top(8);
-        sidebar_label.set_margin_bottom(8);
+        sidebar_label.set_margin_bottom(4);
         sidebar_label.set_margin_start(8);
         sidebar_label.set_margin_end(8);
 
+        // Search narrows the list; also the way to find a friend to start a
+        // brand-new chat with (sending them a message creates the thread).
+        let search = gtk4::SearchEntry::new();
+        search.set_placeholder_text(Some("Search chats…"));
+        search.set_margin_start(8);
+        search.set_margin_end(8);
+        search.set_margin_bottom(6);
+
         let sidebar = gtk4::Box::new(Orientation::Vertical, 0);
         sidebar.append(&sidebar_label);
+        sidebar.append(&search);
         sidebar.append(&conv_scroll);
 
         // ---- chat area ----
@@ -124,6 +134,7 @@ impl MainUi {
         window.present();
         Self {
             conversations,
+            search,
             stack,
             chat_title,
             messages,
@@ -170,6 +181,8 @@ pub struct Conversation {
     pub last_ts: i64,
     pub preview: String,
     pub is_self: bool,
+    /// Messages not read yet (client-side counter).
+    pub unread: usize,
 }
 
 pub type DisplayNames = HashMap<String, String>;

@@ -24,6 +24,12 @@ pub enum UiEvent {
     HistoryFailed { thread_type: ThreadType },
     Message(Box<ZaloMessage>),
     Undo { thread_id: String, msg_id: Option<String> },
+    /// One of our messages reached someone's device.
+    Delivered { thread_id: String, msg_id: String },
+    /// Someone saw our messages.
+    Seen { thread_id: String, msg_ids: Vec<String> },
+    /// A reaction was put on (None code = taken off) a message.
+    Reaction { thread_id: String, msg_id: String, user_id: String, icon_code: Option<String> },
 
     // Connection state / misc
     Connected,
@@ -32,11 +38,16 @@ pub enum UiEvent {
     Notice { text: String },
 
     // Local SQLite cache
-    /// Cached conversations found at startup (thread id, type code, last activity).
-    CacheConversations { convs: Vec<(String, u8, i64)> },
+    /// Cached conversations found at startup (thread id, type, last activity,
+    /// read cursor).
+    CacheConversations { convs: Vec<crate::db::StoredConversation> },
     /// A conversation's cached messages, restored from disk.
     ThreadCacheLoaded { thread_id: String, messages: Vec<crate::db::StoredMessage> },
 
     // Loaded image bytes for a message bubble
     ImageLoaded { msg_id: String, bytes: Vec<u8> },
+    /// An attachment was saved to disk.
+    FileSaved { msg_id: String, path: String },
+    /// An attachment download failed.
+    FileSaveFailed { msg_id: String, reason: String },
 }
