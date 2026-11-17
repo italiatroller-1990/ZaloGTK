@@ -6,6 +6,7 @@ pub mod mainwin;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gtk4::prelude::*;
@@ -88,7 +89,8 @@ pub struct AppState {
     /// a change forces a re-render of those decorations.
     chat_sig: u64,
     /// True while the sidebar is being rebuilt (programmatic selection changes).
-    suppress_selection: bool,
+    suppress_selection: Arc<AtomicBool>,
+
 }
 
 impl AppState {
@@ -126,7 +128,8 @@ impl AppState {
             chat_selected: None,
             chat_rendered: Vec::new(),
             chat_sig: 0,
-            suppress_selection: false,
+            suppress_selection: Arc::new(AtomicBool::new(false)),
+
         }
     }
 
@@ -709,7 +712,7 @@ impl AppState {
 
         self.convs = convs;
 
-        self.suppress_selection = true;
+        self.suppress_selection.store(true, Ordering::Relaxed);
         MainUi::clear_rows(&main.conversations);
         let selected = self.selected.clone();
         let list = main.conversations.clone();
@@ -721,7 +724,7 @@ impl AppState {
                 list.select_row(Some(&row));
             }
         }
-        self.suppress_selection = false;
+        self.suppress_selection.store(false, Ordering::Relaxed);
     }
 
     /// Single-click / activate on a sidebar row.
@@ -1094,8 +1097,9 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
     // Single click. Guarded: rebuilding the sidebar changes the selection
     // (and fires this signal) programmatically.
     let me_click = me.clone();
+    let suppress = me_click.borrow().suppress_selection.clone();
     conv_list.connect_selected_rows_changed(move |list| {
-        if me_click.borrow().suppress_selection {
+        if suppress.load(Ordering::Relaxed) {
             return;
         }
         if let Some(row) = list.selected_row() {
