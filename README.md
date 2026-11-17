@@ -27,6 +27,7 @@ Zalo's official desktop client is built on Electron, which is heavy on resources
 
 - [zca-js](https://github.com/RFS-ADRENO/zca-js): an unofficial Zalo API for JavaScript, used as a reference for the Zalo Web protocol.
 - [ZaloDataExtractor](https://github.com/JustKemForFun/ZaloDataExtractor) and [Zalo-F12](https://github.com/ElectroHeavenVN/Zalo-F12): community tools that helped with understanding how the client works.
+- [zca-rs](https://github.com/huydangg/zca-rs): rewrite of zca-js
 
 ## License
 
