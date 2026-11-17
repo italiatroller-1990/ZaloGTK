@@ -10,7 +10,7 @@ A lightweight, native Zalo client built with GTK4 and Rust.
 
 ## About
 
-ZaloGTK is a Zalo client written in Rust with GTK4 with the help of GLM 5.3 Flash (Through Mistral Vibe) and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
+ZaloGTK is a Zalo client written in Rust with GTK4 with the help of GLM 5.3 Flash (Through Mistral Vibe) and Mistral Medium 3.5 and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
 
 ## Aim
 
@@ -27,7 +27,7 @@ Zalo's official desktop client is built on Electron, which is heavy on resources
 
 - [zca-js](https://github.com/RFS-ADRENO/zca-js): an unofficial Zalo API for JavaScript, used as a reference for the Zalo Web protocol.
 - [ZaloDataExtractor](https://github.com/JustKemForFun/ZaloDataExtractor) and [Zalo-F12](https://github.com/ElectroHeavenVN/Zalo-F12): community tools that helped with understanding how the client works.
-- [zca-rs](https://github.com/huydangg/zca-rs): rewrite of zca-js
+- [zca-rs](https://github.com/huydangg/zca-rs): rewrite of zca-js, main dependecy of this project to make most server-side Zalo's logic work.
 
 ## Status
 

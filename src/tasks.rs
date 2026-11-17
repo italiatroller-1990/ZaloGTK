@@ -28,14 +28,19 @@ fn reconnect_policy() -> ReconnectPolicy {
 /// Service / Windows Credential Manager / Apple Keychain), from the legacy
 /// credentials file (migrated into the keyring when it is reachable), or with
 /// a QR login when nothing is stored.
-pub async fn login(tx: futures_channel::mpsc::UnboundedSender<UiEvent>, shutdown: tokio::sync::watch::Receiver<bool>) {
+pub async fn login(
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let loaded = match tokio::task::spawn_blocking(sessions::load).await {
         Ok(inner) => inner,
         Err(e) => Err(format!("{e}")),
     };
     match loaded {
         Ok(Some((json, source))) => {
-            let _ = tx.unbounded_send(UiEvent::LoginStatus { text: "Signing in…".into() });
+            let _ = tx.unbounded_send(UiEvent::LoginStatus {
+                text: "Signing in…".into(),
+            });
             if source == sessions::Source::File {
                 migrate_to_keyring(&json, &tx).await;
             }
@@ -43,14 +48,18 @@ pub async fn login(tx: futures_channel::mpsc::UnboundedSender<UiEvent>, shutdown
                 Ok(creds) => start_session(creds, tx, shutdown).await,
                 Err(e) => {
                     let _ = tx.unbounded_send(UiEvent::Notice {
-                        text: format!("The stored session is unreadable ({e}); log in again by QR."),
+                        text: format!(
+                            "The stored session is unreadable ({e}); log in again by QR."
+                        ),
                     });
                     qr_login(tx, shutdown).await;
                 }
             }
         }
         Ok(None) => {
-            let _ = tx.unbounded_send(UiEvent::LoginStatus { text: "Loading QR code…".into() });
+            let _ = tx.unbounded_send(UiEvent::LoginStatus {
+                text: "Loading QR code…".into(),
+            });
             qr_login(tx, shutdown).await;
         }
         Err(e) => {
@@ -70,15 +79,21 @@ async fn migrate_to_keyring(json: &str, tx: &futures_channel::mpsc::UnboundedSen
     if let Ok(Ok(sessions::Source::Keyring)) =
         tokio::task::spawn_blocking(move || sessions::store(&json)).await
     {
-        let _ = tx.unbounded_send(UiEvent::Notice { text: "Session moved into the system keyring.".into() });
+        let _ = tx.unbounded_send(UiEvent::Notice {
+            text: "Session moved into the system keyring.".into(),
+        });
     }
 }
 
 /// Persist credentials through the keyring-first store, reporting failures.
-async fn persist_session(creds: &zca_rust::Credentials, tx: &futures_channel::mpsc::UnboundedSender<UiEvent>) {
+async fn persist_session(
+    creds: &zca_rust::Credentials,
+    tx: &futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
     match sessions::to_json(creds) {
         Ok(json) => {
-            if let Err(e) = tokio::task::spawn_blocking(move || sessions::store(&json)).await
+            if let Err(e) = tokio::task::spawn_blocking(move || sessions::store(&json))
+                .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r)
             {
@@ -88,8 +103,9 @@ async fn persist_session(creds: &zca_rust::Credentials, tx: &futures_channel::mp
             }
         }
         Err(e) => {
-            let _ = tx
-                .unbounded_send(UiEvent::Notice { text: format!("Could not serialize the session ({e}).") });
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not serialize the session ({e})."),
+            });
         }
     }
 }
@@ -114,7 +130,9 @@ pub async fn qr_login(
     match result {
         Ok(creds) => start_session(creds, tx, shutdown).await,
         Err(e) => {
-            let _ = tx.unbounded_send(UiEvent::QrFailed { reason: e.to_string() });
+            let _ = tx.unbounded_send(UiEvent::QrFailed {
+                reason: e.to_string(),
+            });
         }
     }
 }
@@ -131,14 +149,21 @@ pub async fn start_session(
         Err(zca_rust::Error::Auth(_)) => {
             // The stored session is dead: throw it away so the next run QRs
             // immediately instead of trying the expired cookies first.
-            if let Err(e) = tokio::task::spawn_blocking(sessions::clear).await.unwrap_or_else(|e| Err(e.to_string())) {
-                let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Could not remove the expired session ({e}).") });
+            if let Err(e) = tokio::task::spawn_blocking(sessions::clear)
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            {
+                let _ = tx.unbounded_send(UiEvent::Notice {
+                    text: format!("Could not remove the expired session ({e})."),
+                });
             }
             let _ = tx.unbounded_send(UiEvent::SessionExpired);
             return;
         }
         Err(e) => {
-            let _ = tx.unbounded_send(UiEvent::SessionFailed { reason: e.to_string() });
+            let _ = tx.unbounded_send(UiEvent::SessionFailed {
+                reason: e.to_string(),
+            });
             return;
         }
     };
@@ -172,11 +197,15 @@ async fn listener_supervisor(
         if *shutdown.borrow() {
             return;
         }
-        let opts = ListenOptions { reconnect: reconnect_policy() };
+        let opts = ListenOptions {
+            reconnect: reconnect_policy(),
+        };
         let mut listener = match client.listen_with(opts) {
             Ok(l) => l,
             Err(e) => {
-                let _ = tx.unbounded_send(UiEvent::ListenerStopped { reason: e.to_string() });
+                let _ = tx.unbounded_send(UiEvent::ListenerStopped {
+                    reason: e.to_string(),
+                });
                 if cooldown(&mut shutdown).await {
                     return;
                 }
@@ -209,10 +238,25 @@ async fn listener_supervisor(
                     UiEvent::Connected
                 }
                 Event::Message(m) | Event::GroupMessage(m) => UiEvent::Message(Box::new(m)),
-                Event::History { thread_type, messages } => UiEvent::History { thread_type, messages },
-                Event::Undo(u) => UiEvent::Undo { thread_id: u.thread_id, msg_id: u.msg_id },
-                Event::Delivered(d) => UiEvent::Delivered { thread_id: d.thread_id, msg_id: d.msg_id },
-                Event::Seen(s) => UiEvent::Seen { thread_id: s.thread_id, msg_ids: s.msg_ids },
+                Event::History {
+                    thread_type,
+                    messages,
+                } => UiEvent::History {
+                    thread_type,
+                    messages,
+                },
+                Event::Undo(u) => UiEvent::Undo {
+                    thread_id: u.thread_id,
+                    msg_id: u.msg_id,
+                },
+                Event::Delivered(d) => UiEvent::Delivered {
+                    thread_id: d.thread_id,
+                    msg_id: d.msg_id,
+                },
+                Event::Seen(s) => UiEvent::Seen {
+                    thread_id: s.thread_id,
+                    msg_ids: s.msg_ids,
+                },
                 Event::Reaction(r) => UiEvent::Reaction {
                     thread_id: r.thread_id,
                     msg_id: r.msg_id,
@@ -223,7 +267,9 @@ async fn listener_supervisor(
                         other => Some(other.code().to_string()),
                     },
                 },
-                Event::Disconnected { reason } => UiEvent::Notice { text: format!("Disconnected: {reason}") },
+                Event::Disconnected { reason } => UiEvent::Notice {
+                    text: format!("Disconnected: {reason}"),
+                },
                 Event::Reconnecting { attempt, .. } => UiEvent::Reconnecting { attempt },
                 Event::Stopped { reason } => {
                     let _ = tx.unbounded_send(UiEvent::ListenerStopped { reason });
@@ -261,7 +307,9 @@ async fn contacts_task(client: Client, tx: futures_channel::mpsc::UnboundedSende
             })
             .collect::<Vec<_>>(),
         Err(e) => {
-            let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Could not load friends: {e}") });
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not load friends: {e}"),
+            });
             Vec::new()
         }
     };
@@ -274,7 +322,9 @@ async fn contacts_task(client: Client, tx: futures_channel::mpsc::UnboundedSende
             .into_iter()
             .collect::<Vec<_>>(),
         Err(e) => {
-            let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Could not load groups: {e}") });
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not load groups: {e}"),
+            });
             Vec::new()
         }
     };
@@ -284,9 +334,20 @@ async fn contacts_task(client: Client, tx: futures_channel::mpsc::UnboundedSende
 
 /// Download an image / sticker / GIF thumb for a message bubble. The result
 /// is shown in the row that asked for it (dropped if the view moved on).
-pub async fn fetch_image(client: reqwest::Client, url: String, msg_id: String, tx: futures_channel::mpsc::UnboundedSender<UiEvent>) {
+pub async fn fetch_image(
+    client: reqwest::Client,
+    url: String,
+    msg_id: String,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
     let result = async {
-        let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
+        let bytes = client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
         Ok::<Vec<u8>, reqwest::Error>(bytes.to_vec())
     }
     .await;
@@ -307,13 +368,25 @@ pub async fn save_attachment(
 ) {
     let result: Result<std::path::PathBuf, String> = async {
         let dir = downloads_dir();
-        tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| e.to_string())?;
         // Keep the filename recognisable; only replace path-hostile parts.
         let safe: String = filename
             .chars()
-            .map(|c| if matches!(c, '/' | '\\' | '\0' | ':') { '_' } else { c })
+            .map(|c| {
+                if matches!(c, '/' | '\\' | '\0' | ':') {
+                    '_'
+                } else {
+                    c
+                }
+            })
             .collect();
-        let mut path = dir.join(if safe.is_empty() { "attachment".to_string() } else { safe });
+        let mut path = dir.join(if safe.is_empty() {
+            "attachment".to_string()
+        } else {
+            safe
+        });
         // Never overwrite: number duplicate downloads.
         let stem = path.file_stem().map(|s| s.to_os_string());
         let ext = path.extension().map(|s| s.to_os_string());
@@ -328,15 +401,29 @@ pub async fn save_attachment(
             path.set_file_name(name);
             n += 1;
         }
-        let bytes = client.get(&url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-        tokio::fs::write(&path, &bytes).await.map_err(|e| e.to_string())?;
+        let bytes = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .bytes()
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(path)
     }
     .await;
 
     match result {
         Ok(path) => {
-            let _ = tx.unbounded_send(UiEvent::FileSaved { msg_id, path: path.to_string_lossy().into_owned() });
+            let _ = tx.unbounded_send(UiEvent::FileSaved {
+                msg_id,
+                path: path.to_string_lossy().into_owned(),
+            });
         }
         Err(reason) => {
             let _ = tx.unbounded_send(UiEvent::FileSaveFailed { msg_id, reason });
@@ -358,6 +445,9 @@ mod tests {
         assert_eq!(policy.initial_delay, Duration::from_secs(2));
         assert_eq!(policy.max_delay, Duration::from_secs(60));
         assert!(policy.initial_delay < policy.max_delay);
-        assert!(LISTEN_RESTART_COOLDOWN >= Duration::from_secs(5), "restarts are not instant");
+        assert!(
+            LISTEN_RESTART_COOLDOWN >= Duration::from_secs(5),
+            "restarts are not instant"
+        );
     }
 }

@@ -110,7 +110,9 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         migrate(&conn)?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     /// Store one message and touch its conversation, in one transaction.
@@ -122,7 +124,8 @@ impl Db {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             write_message(&tx, &m).map_err(|e| e.to_string())?;
-            touch_conversation(&tx, &m.thread_id, m.thread_type, m.ts).map_err(|e| e.to_string())?;
+            touch_conversation(&tx, &m.thread_id, m.thread_type, m.ts)
+                .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())
         })
         .await
@@ -131,7 +134,11 @@ impl Db {
 
     /// Batch-store messages of one conversation (history pages, cache merges)
     /// in a single transaction, then touch the conversation once.
-    pub async fn put_messages(&self, msgs: Vec<StoredMessage>, thread_type: u8) -> Result<(), String> {
+    pub async fn put_messages(
+        &self,
+        msgs: Vec<StoredMessage>,
+        thread_type: u8,
+    ) -> Result<(), String> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let last_ts = msgs.iter().map(|m| m.ts).max().unwrap_or(0);
@@ -175,7 +182,11 @@ impl Db {
     }
 
     /// One conversation's cached messages, newest last, capped.
-    pub async fn load_thread(&self, thread_id: &str, limit: u32) -> Result<Vec<StoredMessage>, String> {
+    pub async fn load_thread(
+        &self,
+        thread_id: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredMessage>, String> {
         let thread_id = thread_id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -235,8 +246,11 @@ impl Db {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
-            conn.execute("UPDATE messages SET receipt = ?1 WHERE msg_id = ?2", params![v, msg_id])
-                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE messages SET receipt = ?1 WHERE msg_id = ?2",
+                params![v, msg_id],
+            )
+            .map_err(|e| e.to_string())?;
             Ok(())
         })
         .await
@@ -250,8 +264,11 @@ impl Db {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
-            conn.execute("UPDATE messages SET reactions = ?1 WHERE msg_id = ?2", params![reactions_json, msg_id])
-                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE messages SET reactions = ?1 WHERE msg_id = ?2",
+                params![reactions_json, msg_id],
+            )
+            .map_err(|e| e.to_string())?;
             Ok(())
         })
         .await
@@ -281,7 +298,12 @@ fn write_message(conn: &Connection, m: &StoredMessage) -> Result<(), rusqlite::E
     Ok(())
 }
 
-fn touch_conversation(conn: &Connection, thread_id: &str, thread_type: u8, ts: i64) -> Result<(), rusqlite::Error> {
+fn touch_conversation(
+    conn: &Connection,
+    thread_id: &str,
+    thread_type: u8,
+    ts: i64,
+) -> Result<(), rusqlite::Error> {
     // Insert if absent; otherwise only move last_ts forward (cache, not truth).
     conn.execute(
         "INSERT INTO conversations (thread_id, thread_type, last_ts, updated_at)
@@ -391,7 +413,10 @@ mod tests {
             raw_msg(id, ts)
         };
         let m = ZaloMessage::from_json(&raw, thread_type_from_code(tt), "me1").expect("decodes");
-        assert_eq!(m.thread_id, thread, "thread_of derives the thread from the raw json");
+        assert_eq!(
+            m.thread_id, thread,
+            "thread_of derives the thread from the raw json"
+        );
         StoredMessage::from_message(&m)
     }
 
@@ -449,12 +474,19 @@ mod tests {
             test_msg("20", 200, "friend1", 0),
         ];
         db.put_messages(batch, 0).await.expect("batch 1");
-        let batch2 = vec![test_msg("25", 250, "friend1", 0), test_msg("15", 150, "friend1", 0)];
+        let batch2 = vec![
+            test_msg("25", 250, "friend1", 0),
+            test_msg("15", 150, "friend1", 0),
+        ];
         db.put_messages(batch2, 0).await.expect("batch 2");
 
         let loaded = db.load_thread("friend1", 200).await.expect("thread");
         let ids: Vec<&str> = loaded.iter().map(|m| m.msg_id.as_str()).collect();
-        assert_eq!(ids, ["15", "20", "25", "30"], "newest last, overlaps merged");
+        assert_eq!(
+            ids,
+            ["15", "20", "25", "30"],
+            "newest last, overlaps merged"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -462,8 +494,12 @@ mod tests {
     async fn conversation_last_ts_never_moves_back() {
         let path = temp_db("touch");
         let db = Db::open(&path).expect("open");
-        db.put_message(&test_msg("1", 500, "friend1", 0)).await.expect("w1");
-        db.put_message(&test_msg("0", 100, "friend1", 0)).await.expect("w2 (older)");
+        db.put_message(&test_msg("1", 500, "friend1", 0))
+            .await
+            .expect("w1");
+        db.put_message(&test_msg("0", 100, "friend1", 0))
+            .await
+            .expect("w2 (older)");
         let convs = db.load_conversations().await.expect("convs");
         assert_eq!(convs[0].last_ts, 500);
         let _ = std::fs::remove_file(&path);
@@ -473,17 +509,26 @@ mod tests {
     async fn receipt_reactions_and_read_cursor_survive_reopen() {
         let path = temp_db("decor");
         let db = Db::open(&path).expect("open");
-        db.put_message(&test_msg("1", 100, "friend1", 0)).await.expect("w1");
+        db.put_message(&test_msg("1", 100, "friend1", 0))
+            .await
+            .expect("w1");
         db.set_receipt("1", 2).await.expect("receipt");
-        db.set_reactions("1", r#"[{"u":"u1","i":"/-heart"},{"u":"u2","i":":>"}]"#.to_string())
-            .await.expect("reactions");
+        db.set_reactions(
+            "1",
+            r#"[{"u":"u1","i":"/-heart"},{"u":"u2","i":":>"}]"#.to_string(),
+        )
+        .await
+        .expect("reactions");
         db.set_last_read("friend1", 100).await.expect("read cursor");
 
         let reopened = Db::open(&path).expect("reopen");
         let loaded = reopened.load_thread("friend1", 200).await.expect("thread");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].receipt, 2);
-        assert_eq!(loaded[0].reactions, r#"[{"u":"u1","i":"/-heart"},{"u":"u2","i":":>"}]"#);
+        assert_eq!(
+            loaded[0].reactions,
+            r#"[{"u":"u1","i":"/-heart"},{"u":"u2","i":":>"}]"#
+        );
 
         let convs = reopened.load_conversations().await.expect("convs");
         assert_eq!(convs.len(), 1);
@@ -495,9 +540,13 @@ mod tests {
     async fn read_cursor_never_moves_back() {
         let path = temp_db("decor-monotone");
         let db = Db::open(&path).expect("open");
-        db.put_message(&test_msg("1", 100, "friend1", 0)).await.expect("w1");
+        db.put_message(&test_msg("1", 100, "friend1", 0))
+            .await
+            .expect("w1");
         db.set_last_read("friend1", 250).await.expect("cursor");
-        db.set_last_read("friend1", 120).await.expect("older cursor ignored");
+        db.set_last_read("friend1", 120)
+            .await
+            .expect("older cursor ignored");
         let convs = db.load_conversations().await.expect("convs");
         assert_eq!(convs[0].last_read_ts, 250);
         // Receipt monotonicity is the model's job; the cache takes the value
@@ -514,7 +563,9 @@ mod tests {
             test_msg("g2", 20, "group9", 1),
         ];
         batch.push(test_msg("u1", 30, "friend1", 0));
-        db.put_messages(batch[..2].to_vec(), 1).await.expect("batch group");
+        db.put_messages(batch[..2].to_vec(), 1)
+            .await
+            .expect("batch group");
         db.put_message(&batch[2]).await.expect("single dm");
 
         let dm = db.load_thread("friend1", 200).await.expect("dm");
@@ -535,7 +586,9 @@ mod tests {
     async fn delete_removes_recalled_message() {
         let path = temp_db("delete");
         let db = Db::open(&path).expect("open");
-        db.put_message(&test_msg("1", 100, "friend1", 0)).await.expect("write");
+        db.put_message(&test_msg("1", 100, "friend1", 0))
+            .await
+            .expect("write");
         db.delete_message("1").await.expect("delete");
         let loaded = db.load_thread("friend1", 200).await.expect("thread");
         assert!(loaded.is_empty());
@@ -552,13 +605,17 @@ mod tests {
             let db = Db::open(&path).expect("open v0→v1");
             // Sanity: user_version stamped.
             // (checked below on reopen)
-            db.put_message(&test_msg("1", 100, "friend1", 0)).await.expect("write");
+            db.put_message(&test_msg("1", 100, "friend1", 0))
+                .await
+                .expect("write");
             assert_eq!(db.load_thread("friend1", 10).await.unwrap().len(), 1);
         }
         // Reopen: migrations must be idempotent and data must survive.
         let db = Db::open(&path).expect("reopen");
         let conn = db.conn.lock().unwrap();
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
         let tables: i64 = conn
             .query_row(
@@ -569,7 +626,10 @@ mod tests {
             .unwrap();
         assert_eq!(tables, 2);
         drop(conn);
-        let loaded = db.load_thread("friend1", 10).await.expect("thread after reopen");
+        let loaded = db
+            .load_thread("friend1", 10)
+            .await
+            .expect("thread after reopen");
         assert_eq!(loaded.len(), 1);
         let _ = std::fs::remove_file(&path);
     }
@@ -579,11 +639,14 @@ mod tests {
         let path = temp_db("newer");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 10).unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 10)
+                .unwrap();
         }
         let db = Db::open(&path).expect("open does not fail on a newer schema");
         let conn = db.conn.lock().unwrap();
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(v, SCHEMA_VERSION + 10, "never downgrade someone's cache");
         let _ = std::fs::remove_file(&path);
     }

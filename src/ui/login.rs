@@ -47,7 +47,12 @@ impl LoginUi {
         window.set_child(Some(&root));
 
         window.present();
-        Self { window: window.into(), qr, status, error }
+        Self {
+            window: window.into(),
+            qr,
+            status,
+            error,
+        }
     }
 
     pub fn set_qr_png(&self, png: &[u8]) {

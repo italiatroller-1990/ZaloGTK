@@ -110,7 +110,9 @@ impl Thread {
         let idx = self.messages.partition_point(|old| old.ts <= m.ts);
         if m.is_self {
             // Our own messages start at "sent" until receipts arrive.
-            self.receipts.entry(m.msg_id.clone()).or_insert(Receipt::Sent);
+            self.receipts
+                .entry(m.msg_id.clone())
+                .or_insert(Receipt::Sent);
         }
         self.messages.insert(idx, m);
         self.sync_oldest();
@@ -189,7 +191,10 @@ impl Thread {
         let list = self.reactions.entry(msg_id.to_string()).or_default();
         list.retain(|r| r.user_id != user_id);
         if let Some(icon) = icon {
-            list.push(ReactionEntry { user_id: user_id.to_string(), icon: icon.to_string() });
+            list.push(ReactionEntry {
+                user_id: user_id.to_string(),
+                icon: icon.to_string(),
+            });
         }
         if list.is_empty() {
             self.reactions.remove(msg_id);
@@ -209,7 +214,11 @@ impl Thread {
 
     /// Whether the message was sent by us.
     pub fn is_own(&self, msg_id: &str) -> bool {
-        self.contains_msg(msg_id) && self.messages.iter().any(|m| m.msg_id == msg_id && m.is_self)
+        self.contains_msg(msg_id)
+            && self
+                .messages
+                .iter()
+                .any(|m| m.msg_id == msg_id && m.is_self)
     }
 
     /// The reactions of one message as serializable JSON for the cache.
@@ -326,10 +335,17 @@ mod tests {
         let mut t = Thread::new(ThreadType::User);
         t.insert(own("10", 100));
         assert_eq!(t.receipt_of("10"), Receipt::Sent);
-        assert_eq!(t.receipt_of("missing"), Receipt::Sent, "unknown messages report sent");
+        assert_eq!(
+            t.receipt_of("missing"),
+            Receipt::Sent,
+            "unknown messages report sent"
+        );
         assert!(t.set_receipt("10", Receipt::Delivered));
         assert!(!t.set_receipt("10", Receipt::Sent), "never downgrade");
-        assert!(!t.set_receipt("10", Receipt::Delivered), "unchanged reports false");
+        assert!(
+            !t.set_receipt("10", Receipt::Delivered),
+            "unchanged reports false"
+        );
         assert!(t.set_receipt("10", Receipt::Seen));
         assert_eq!(t.receipt_of("10"), Receipt::Seen);
     }
@@ -345,15 +361,27 @@ mod tests {
         assert_eq!(
             t.reactions_of("10"),
             [
-                ReactionEntry { user_id: "u2".into(), icon: ":-h".into() },
-                ReactionEntry { user_id: "u1".into(), icon: ":>".into() },
+                ReactionEntry {
+                    user_id: "u2".into(),
+                    icon: ":-h".into()
+                },
+                ReactionEntry {
+                    user_id: "u1".into(),
+                    icon: ":>".into()
+                },
             ]
         );
         // Removing the last person's reaction clears the message entirely.
         assert!(t.apply_reaction("10", "u1", None));
         assert_eq!(t.reactions_of("10").len(), 1);
-        assert!(!t.apply_reaction("10", "u1", None), "removing an absent reaction is a no-op");
-        assert!(!t.apply_reaction("11", "u9", None), "removal on another message is a no-op");
+        assert!(
+            !t.apply_reaction("10", "u1", None),
+            "removing an absent reaction is a no-op"
+        );
+        assert!(
+            !t.apply_reaction("11", "u9", None),
+            "removal on another message is a no-op"
+        );
         assert!(t.apply_reaction("10", "u2", None));
         assert!(t.reactions_of("10").is_empty());
     }

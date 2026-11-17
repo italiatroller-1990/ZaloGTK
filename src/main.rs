@@ -58,7 +58,9 @@ fn main() -> glib::ExitCode {
             shutdown_tx,
         )));
         if let Some(err) = db_error {
-            let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Message cache disabled: {err}") });
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Message cache disabled: {err}"),
+            });
         }
 
         // The login window shows up right away and the tokio task fills it

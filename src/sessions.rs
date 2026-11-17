@@ -33,7 +33,10 @@ pub fn load() -> Result<Option<(String, Source)>, String> {
     }
     let path = crate::store::credentials_path();
     match std::fs::read(&path) {
-        Ok(bytes) if !bytes.is_empty() => Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), Source::File))),
+        Ok(bytes) if !bytes.is_empty() => Ok(Some((
+            String::from_utf8_lossy(&bytes).into_owned(),
+            Source::File,
+        ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
         Ok(_) => Ok(None),
@@ -55,7 +58,9 @@ pub fn store(json: &str) -> Result<Source, String> {
                 Err(e) => {
                     // The keyring copy is in place; the stray file is not
                     // fatal, but report it.
-                    return Err(format!("keyring updated, but the old credentials file could not be removed: {e}"));
+                    return Err(format!(
+                        "keyring updated, but the old credentials file could not be removed: {e}"
+                    ));
                 }
             }
             return Ok(Source::Keyring);
@@ -74,7 +79,8 @@ fn store_in_file(json: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

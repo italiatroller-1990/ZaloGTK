@@ -1227,17 +1227,14 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
         )
     };
 
-    let handle_row = |me: &Rc<RefCell<AppState>>, row: &ListBoxRow| {
-        let tid = row.widget_name().to_string();
-        if tid.is_empty() {
-            return;
-        }
-        me.borrow_mut().select_thread(&tid);
-    };
-
     // Double click / Enter.
     let me_act = me.clone();
-    conv_list.connect_row_activated(move |_, row| handle_row(&me_act, row));
+    conv_list.connect_row_activated(move |_, row| {
+        let tid = row.widget_name().to_string();
+        if !tid.is_empty() {
+            me_act.borrow_mut().select_thread(&tid);
+        }
+    });
 
     // Single click. Guarded: rebuilding the sidebar changes the selection
     // (and fires this signal) programmatically.
@@ -1248,7 +1245,15 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
             return;
         }
         if let Some(row) = list.selected_row() {
-            handle_row(&me_click, &row);
+            let me_click = me_click.clone();
+            let row_clone = row.clone();
+            // Defer to avoid RefCell reentrancy during rebuild_sidebar
+            gtk4::glib::idle_add_local_once(move || {
+                let tid = row_clone.widget_name().to_string();
+                if !tid.is_empty() {
+                    me_click.borrow_mut().select_thread(&tid);
+                }
+            });
         }
     });
 
@@ -1270,11 +1275,17 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
     // Sidebar search filters the conversation list as you type.
     let me_search = me.clone();
     search.connect_search_changed(move |s| {
-        let mut st = me_search.borrow_mut();
-        st.search = s.text().to_lowercase();
-        st.rebuild_sidebar();
-        // Being filtered away while looking at a conversation changes nothing
-        // about it; the chat view is left as it is.
+        // Set search string and trigger rebuild
+        let me_search = me_search.clone();
+        let search_text = s.text().to_lowercase();
+        // Defer to avoid RefCell reentrancy during rebuild_sidebar
+        gtk4::glib::idle_add_local_once(move || {
+            let mut st = me_search.borrow_mut();
+            st.search = search_text;
+            st.rebuild_sidebar();
+            // Being filtered away while looking at a conversation changes nothing
+            // about it; the chat view is left as it is.
+        });
     });
 }
 
@@ -1701,42 +1712,75 @@ pub fn time_str(ts_ms: i64) -> String {
     }
 }
 
-/// Bubble styling for chat rows.
+/// Load application CSS from file or fallback to embedded styles.
 pub fn load_css() {
     let css = gtk4::CssProvider::new();
-    css.load_from_string(
+
+    // Try to load from data/ui.css
+    if let Ok(css_str) = std::fs::read_to_string("data/ui.css") {
+        css.load_from_string(&css_str);
+        gtk4::style_context_add_provider_for_display(
+            &gtk4::gdk::Display::default().expect("no default display (run in a desktop session)"),
+            &css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        return;
+    }
+
+    // Fallback to embedded CSS
+    let _ = css.load_from_string(
         "
         .bubble {
-            padding: 6px 10px;
-            border-radius: 12px;
-            background-color: mix(@window_bg_color, @theme_fg_color, 0.09);
+            padding: 8px 12px;
+            border-radius: 16px;
+            max-width: 70%;
+            background-color: mix(@window_bg_color, @theme_fg_color, 0.08);
         }
         .bubble.own {
-            background-color: mix(@accent_bg_color, @window_bg_color, 0.55);
+            background-color: @accent_bg;
+            color: @accent_fg;
         }
         .caption {
-            font-size: smaller;
+            font-size: 11px;
+            color: mix(@window_bg_color, @theme_fg_color, 0.5);
+            margin-bottom: 2px;
         }
         .unread-pill {
             padding: 1px 8px;
             border-radius: 10px;
-            background-color: @accent_bg_color;
-            color: @accent_fg_color;
-            font-size: smaller;
-            font-weight: bold;
+            background-color: @accent_bg;
+            color: @accent_fg;
+            font-size: 11px;
+            font-weight: 600;
         }
         .reaction-pill {
-            padding: 1px 8px;
-            border-radius: 10px;
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-size: 12px;
             background-color: mix(@window_bg_color, @theme_fg_color, 0.12);
-            font-size: smaller;
+            margin-top: 4px;
         }
         .reaction-btn {
-            font-size: x-large;
-            padding: 2px 6px;
+            font-size: 18px;
+            padding: 2px 8px;
+            border-radius: 8px;
         }
-        .save-btn {
-            font-size: smaller;
+        .composer {
+            background-color: @window_bg;
+            border-top: 1px solid mix(@window_bg_color, @theme_fg_color, 0.2);
+            padding: 8px 12px;
+        }
+        .composer entry {
+            background-color: mix(@window_bg_color, @theme_bg_color, 0.5);
+            border: 1px solid mix(@window_bg_color, @theme_fg_color, 0.2);
+            border-radius: 8px;
+            padding: 8px 12px;
+            font-size: 14px;
+        }
+        button.flat {
+            background-color: transparent;
+            border: none;
+            padding: 2px 6px;
         }
         ",
     );

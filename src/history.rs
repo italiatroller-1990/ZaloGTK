@@ -18,6 +18,15 @@ pub const MAX_QUIET_PAGES: u32 = 3;
 /// Failed requests in a row before automatic paging stops for a conversation.
 pub const MAX_FAILURES: u32 = 3;
 
+/// Why a global page request was sent: the initial synchronization when a
+/// conversation is opened, or scroll-up pagination for older messages. The
+/// visible synchronization status distinguishes the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReqKind {
+    Initial,
+    Older,
+}
+
 /// Per-conversation history progress. Cursors and flags only; messages live in
 /// the thread itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,6 +145,8 @@ pub struct TypeHistory {
     pub exhausted: bool,
     /// The conversation the in-flight page was requested for.
     pub inflight_for: Option<String>,
+    /// Why the in-flight page was requested (initial sync vs. scroll-up).
+    pub inflight_kind: Option<ReqKind>,
 }
 
 /// Paging bookkeeping for both thread types.
@@ -167,10 +178,14 @@ impl HistoryStore {
     }
 
     /// Mark a page request as sent on behalf of `thread_id`.
-    pub fn begin(&mut self, tt: ThreadType, thread_id: &str) {
+    pub fn begin(&mut self, tt: ThreadType, thread_id: &str, kind: ReqKind) {
         let ty = self.type_state_mut(tt);
-        debug_assert!(ty.inflight_for.is_none(), "one global history request per type at a time");
+        debug_assert!(
+            ty.inflight_for.is_none(),
+            "one global history request per type at a time"
+        );
         ty.inflight_for = Some(thread_id.to_string());
+        ty.inflight_kind = Some(kind);
     }
 
     /// Resolve the in-flight request after its page arrived. `page_is_empty`
@@ -184,18 +199,22 @@ impl HistoryStore {
             ty.exhausted = true;
         }
         ty.inflight_for = None;
+        ty.inflight_kind = None;
     }
 
     /// Resolve the in-flight request after it failed; the requesting
     /// conversation records the failure (cursors stay intact).
     pub fn finish_failure(&mut self, tt: ThreadType) {
         self.type_state_mut(tt).inflight_for = None;
+        self.type_state_mut(tt).inflight_kind = None;
     }
 
     /// Drop every in-flight marker (listener lost; nothing will answer).
     pub fn reset_inflight(&mut self) {
         self.user.inflight_for = None;
+        self.user.inflight_kind = None;
         self.group.inflight_for = None;
+        self.group.inflight_kind = None;
     }
 }
 
@@ -207,57 +226,78 @@ mod tests {
     fn first_page_requested_and_resolved() {
         let mut store = HistoryStore::default();
         let mut thread = ThreadHistory::default();
-        assert_eq!(store.decide("t1", ThreadType::User, &thread), Decision::Request);
+        assert_eq!(
+            store.decide("t1", ThreadType::User, &thread),
+            Decision::Request
+        );
 
-        store.begin(ThreadType::User, "t1");
+        store.begin(ThreadType::User, "t1", ReqKind::Initial);
         // A second request must wait while one is in flight.
-        assert_eq!(store.decide("t1", ThreadType::User, &thread), Decision::Wait);
+        assert_eq!(
+            store.decide("t1", ThreadType::User, &thread),
+            Decision::Wait
+        );
 
         store.finish_page(ThreadType::User, false);
         thread.finish_page(true, Some("m10".to_string()));
         assert_eq!(thread.pages, 1);
         assert_eq!(thread.quiet_pages, 0);
         assert_eq!(thread.oldest_msg_id.as_deref(), Some("m10"));
-        assert_eq!(store.decide("t1", ThreadType::User, &thread), Decision::Request);
+        assert_eq!(
+            store.decide("t1", ThreadType::User, &thread),
+            Decision::Request
+        );
     }
 
     #[test]
     fn failed_requests_allow_retry_and_do_not_corrupt_state() {
         let mut store = HistoryStore::default();
         let mut thread = ThreadHistory::default();
-        store.begin(ThreadType::Group, "g1");
+        store.begin(ThreadType::Group, "g1", ReqKind::Initial);
         store.finish_failure(ThreadType::Group);
         thread.finish_failure();
         // Cursor would be untouched by the caller; retry is allowed at once
         // (a failure is not a quiet page: retrying cannot infinite-loop
         // because failures cap out after MAX_FAILURES tries).
-        assert_eq!(store.decide("g1", ThreadType::Group, &thread), Decision::Request);
+        assert_eq!(
+            store.decide("g1", ThreadType::Group, &thread),
+            Decision::Request
+        );
 
         for _ in 0..MAX_FAILURES {
-            store.begin(ThreadType::Group, "g1");
+            store.begin(ThreadType::Group, "g1", ReqKind::Initial);
             store.finish_failure(ThreadType::Group);
             thread.finish_failure();
         }
-        assert_eq!(store.decide("g1", ThreadType::Group, &thread), Decision::Wait);
+        assert_eq!(
+            store.decide("g1", ThreadType::Group, &thread),
+            Decision::Wait
+        );
         thread.reset_retries();
-        assert_eq!(store.decide("g1", ThreadType::Group, &thread), Decision::Request);
+        assert_eq!(
+            store.decide("g1", ThreadType::Group, &thread),
+            Decision::Request
+        );
     }
 
     #[test]
     fn empty_page_exhausts_type_but_absence_does_not_exhaust_conversation() {
         let mut store = HistoryStore::default();
         let thread = ThreadHistory::default();
-        store.begin(ThreadType::User, "a");
+        store.begin(ThreadType::User, "a", ReqKind::Initial);
         store.finish_page(ThreadType::User, true); // empty page: nobody got messages
         assert!(store.user.exhausted);
         assert_eq!(store.decide("b", ThreadType::User, &thread), Decision::Wait);
 
         // A page that HAS messages but none of "c" is not exhaustion.
         let mut store2 = HistoryStore::default();
-        store2.begin(ThreadType::User, "a");
+        store2.begin(ThreadType::User, "a", ReqKind::Initial);
         store2.finish_page(ThreadType::User, false);
         assert!(!store2.user.exhausted);
-        assert_eq!(store2.decide("c", ThreadType::User, &thread), Decision::Request);
+        assert_eq!(
+            store2.decide("c", ThreadType::User, &thread),
+            Decision::Request
+        );
     }
 
     #[test]
@@ -265,7 +305,7 @@ mod tests {
         let mut store = HistoryStore::default();
         let mut thread = ThreadHistory::default();
         for _ in 0..MAX_QUIET_PAGES {
-            store.begin(ThreadType::User, "a");
+            store.begin(ThreadType::User, "a", ReqKind::Initial);
             store.finish_page(ThreadType::User, false); // messages, but for others
             thread.finish_page(false, None);
         }
@@ -278,14 +318,20 @@ mod tests {
         let mut store = HistoryStore::default();
         let mut thread = ThreadHistory::default();
         while store.decide("a", ThreadType::Group, &thread) == Decision::Request {
-            store.begin(ThreadType::Group, "a");
+            store.begin(ThreadType::Group, "a", ReqKind::Initial);
             store.finish_page(ThreadType::Group, false);
         }
         assert_eq!(store.user.pages, 0);
         assert_eq!(store.group.pages, MAX_TYPE_PAGES);
-        assert_eq!(store.decide("a", ThreadType::Group, &thread), Decision::Wait);
+        assert_eq!(
+            store.decide("a", ThreadType::Group, &thread),
+            Decision::Wait
+        );
         // Different type still has its own budget.
-        assert_eq!(store.decide("a", ThreadType::User, &thread), Decision::Request);
+        assert_eq!(
+            store.decide("a", ThreadType::User, &thread),
+            Decision::Request
+        );
     }
 
     #[test]
@@ -294,7 +340,7 @@ mod tests {
         let mut a = ThreadHistory::default();
         let mut b = ThreadHistory::default();
 
-        store.begin(ThreadType::User, "a");
+        store.begin(ThreadType::User, "a", ReqKind::Initial);
         // User switches to b while a's page is on the wire.
         assert_eq!(store.decide("b", ThreadType::User, &b), Decision::Wait);
 
@@ -303,11 +349,30 @@ mod tests {
         assert_eq!(a.quiet_pages, 1);
         // Now b can be served.
         assert_eq!(store.decide("b", ThreadType::User, &b), Decision::Request);
-        store.begin(ThreadType::User, "b");
+        store.begin(ThreadType::User, "b", ReqKind::Older);
         assert_eq!(store.user.inflight_for.as_deref(), Some("b"));
+        assert_eq!(store.user.inflight_kind, Some(ReqKind::Older));
         store.finish_page(ThreadType::User, false);
         b.finish_page(true, Some("old".to_string()));
         assert_eq!(b.pages, 1);
         assert_eq!(b.oldest_msg_id.as_deref(), Some("old"));
+        assert_eq!(
+            store.user.inflight_kind, None,
+            "kind clears with the request"
+        );
+    }
+
+    #[test]
+    fn inflight_kind_distinguishes_initial_sync_from_scroll_up() {
+        let mut store = HistoryStore::default();
+        let thread = ThreadHistory::default();
+        store.begin(ThreadType::User, "u1", ReqKind::Initial);
+        assert_eq!(store.user.inflight_kind, Some(ReqKind::Initial));
+        store.finish_page(ThreadType::User, false);
+        store.begin(ThreadType::User, "u1", ReqKind::Older);
+        assert_eq!(store.user.inflight_kind, Some(ReqKind::Older));
+        store.finish_failure(ThreadType::User);
+        assert_eq!(store.user.inflight_kind, None);
+        let _ = thread;
     }
 }

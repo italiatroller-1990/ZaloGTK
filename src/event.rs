@@ -4,53 +4,108 @@ use zca_rust::{Client, ThreadType, ZaloMessage};
 
 pub enum UiEvent {
     // QR login progress
-    QrGenerated { png: Vec<u8> },
-    QrScanned { display_name: String },
+    QrGenerated {
+        png: Vec<u8>,
+    },
+    QrScanned {
+        display_name: String,
+    },
     QrExpired,
-    QrFailed { reason: String },
+    QrFailed {
+        reason: String,
+    },
 
     // Session lifecycle
     /// Login finished (QR or saved cookies) and the session is usable.
-    Ready { client: Client, uid: String },
+    Ready {
+        client: Client,
+        uid: String,
+    },
     /// A saved session existed but is expired/unusable; a QR login is needed.
     SessionExpired,
-    SessionFailed { reason: String },
+    SessionFailed {
+        reason: String,
+    },
     /// An update for the login window's status line (what the background
     /// task is currently doing, e.g. keyring vs QR).
-    LoginStatus { text: String },
+    LoginStatus {
+        text: String,
+    },
 
     // Contacts
-    Contacts { friends: Vec<(String, String)>, groups: Vec<(String, String)> },
+    Contacts {
+        friends: Vec<(String, String)>,
+        groups: Vec<(String, String)>,
+    },
 
     // History + realtime
-    History { thread_type: ThreadType, messages: Vec<ZaloMessage> },
-    HistoryFailed { thread_type: ThreadType },
+    History {
+        thread_type: ThreadType,
+        messages: Vec<ZaloMessage>,
+    },
+    HistoryFailed {
+        thread_type: ThreadType,
+    },
     Message(Box<ZaloMessage>),
-    Undo { thread_id: String, msg_id: Option<String> },
+    Undo {
+        thread_id: String,
+        msg_id: Option<String>,
+    },
     /// One of our messages reached someone's device.
-    Delivered { thread_id: String, msg_id: String },
+    Delivered {
+        thread_id: String,
+        msg_id: String,
+    },
     /// Someone saw our messages.
-    Seen { thread_id: String, msg_ids: Vec<String> },
+    Seen {
+        thread_id: String,
+        msg_ids: Vec<String>,
+    },
     /// A reaction was put on (None code = taken off) a message.
-    Reaction { thread_id: String, msg_id: String, user_id: String, icon_code: Option<String> },
+    Reaction {
+        thread_id: String,
+        msg_id: String,
+        user_id: String,
+        icon_code: Option<String>,
+    },
 
     // Connection state / misc
     Connected,
-    Reconnecting { attempt: u32 },
-    ListenerStopped { reason: String },
-    Notice { text: String },
+    Reconnecting {
+        attempt: u32,
+    },
+    ListenerStopped {
+        reason: String,
+    },
+    Notice {
+        text: String,
+    },
 
     // Local SQLite cache
     /// Cached conversations found at startup (thread id, type, last activity,
     /// read cursor).
-    CacheConversations { convs: Vec<crate::db::StoredConversation> },
+    CacheConversations {
+        convs: Vec<crate::db::StoredConversation>,
+    },
     /// A conversation's cached messages, restored from disk.
-    ThreadCacheLoaded { thread_id: String, messages: Vec<crate::db::StoredMessage> },
+    ThreadCacheLoaded {
+        thread_id: String,
+        messages: Vec<crate::db::StoredMessage>,
+    },
 
     // Loaded image bytes for a message bubble
-    ImageLoaded { msg_id: String, bytes: Vec<u8> },
+    ImageLoaded {
+        msg_id: String,
+        bytes: Vec<u8>,
+    },
     /// An attachment was saved to disk.
-    FileSaved { msg_id: String, path: String },
+    FileSaved {
+        msg_id: String,
+        path: String,
+    },
     /// An attachment download failed.
-    FileSaveFailed { msg_id: String, reason: String },
+    FileSaveFailed {
+        msg_id: String,
+        reason: String,
+    },
 }
