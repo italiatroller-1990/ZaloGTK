@@ -1,6 +1,6 @@
 # ZaloGTK
 
-A lightweight, native Zalo client built with GTK4, LibAdwaita and Rust.
+A lightweight, native Zalo client built with GTK4 and Rust.
 
 > [!WARNING]
 > ZaloGTK is an unofficial client and is not affiliated with Zalo or VNG. Using unofficial clients may get your account locked or banned. Use it at your own risk, and test with a throwaway account.
@@ -10,7 +10,7 @@ A lightweight, native Zalo client built with GTK4, LibAdwaita and Rust.
 
 ## About
 
-ZaloGTK is a Zalo client written in Rust with GTK4 and LibAdwaita with the help of GLM 5.3 Flash (Through Mistral Vibe) and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
+ZaloGTK is a Zalo client written in Rust with GTK4 with the help of GLM 5.3 Flash (Through Mistral Vibe) and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
 
 ## Aim
 
@@ -29,6 +29,27 @@ Zalo's official desktop client is built on Electron, which is heavy on resources
 - [ZaloDataExtractor](https://github.com/JustKemForFun/ZaloDataExtractor) and [Zalo-F12](https://github.com/ElectroHeavenVN/Zalo-F12): community tools that helped with understanding how the client works.
 - [zca-rs](https://github.com/huydangg/zca-rs): rewrite of zca-js
 
+## Status
+
+Early development. Working today:
+
+- QR-code login shown in-app, and saved-cookie login (`~/.local/share/zalogtk/credentials.json`,
+  written mode 0600), with automatic code refresh during login
+- Conversation sidebar (recent chats, friends and groups) with single-click selection
+- Per-conversation history state (own cursor, quiet-page and failure tracking, global
+  type budget) with independent paging, deduplication and overlapping-page merging
+- Older messages load automatically when you scroll to the top of a chat, without
+  losing your scroll position
+- Local SQLite message cache: conversations and messages persist between runs and
+  reappear instantly on startup; the server stays the source of truth
+- Realtime messages over the zca-rs websocket listener with bounded exponential
+  reconnection (2 s … 60 s, 8 tries per connection, cooldown restart), deduplicated
+  against history pages and the cache
+- Loading / empty / failure states, incremental row reuse, sending text messages
+
+See [docs/FEATURES.md](docs/FEATURES.md) for details and current limitations.
+
 ## License
 
-Apache 2.0
+Apache 2.0. Built on [zca-rs](https://github.com/huydangg/zca-rs) (MIT), a rewrite
+of [zca-js](https://github.com/RFS-ADRENO/zca-js) (MIT); see their notices.

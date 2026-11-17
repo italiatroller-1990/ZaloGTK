@@ -1,0 +1,28 @@
+[package]
+name = "zalogtk"
+version = "0.1.0"
+edition = "2021"
+description = "Unofficial GTK4 client for Zalo, built on zca-rs"
+license = "Apache-2.0"
+
+[dependencies]
+# Unofficial Zalo Web API client (QR/cookie login, realtime listener, sending).
+# Not on crates.io yet: use the git repository.
+zca-rust = { git = "https://github.com/huydangg/zca-rs" }
+
+gtk4 = { version = "0.10", features = ["v4_14"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "rt", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# tokio → GTK main loop bridge ('glib::Sender' was removed in glib 0.21)
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Local message cache (system SQLite via pkg-config, no bundled copy)
+rusqlite = { version = "0.37", default-features = false }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
