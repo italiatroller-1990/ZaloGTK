@@ -10,7 +10,7 @@ A lightweight, native Zalo client built with GTK4, LibAdwaita and Rust.
 
 ## About
 
-ZaloGTK is a Zalo client written in Rust with GTK4 and LibAdwaita. Its server-side logic was reverse engineered from the official desktop client with the help of Nvidia Nemotron 3 Ultra and Mistral Large 4, and cross-checked against existing community research (see [Acknowledgements](#acknowledgements)).
+ZaloGTK is a Zalo client written in Rust with GTK4 and LibAdwaita with the help of GLM 5.3 Flash (Through Mistral Vibe) and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
 
 ## Aim
 
