@@ -9,11 +9,17 @@ Implementation details and the current feature/limitation list. The
 
 - QR-code login: the code is shown in the app window; status updates as the phone
   scans and confirms. An expired code is regenerated automatically.
-- Saved-cookie login: session cookies are stored in
-  `$XDG_DATA_HOME/zalogtk/credentials.json` (falls back to
-  `~/.local/share/zalogtk/`), written mode 0600 by zca-rs. Refreshed cookies are
-  saved on every successful login.
-- An expired saved session falls back to the QR flow with a clear message.
+- Persistent login via the OS keyring: the session cookies are stored in the
+  Secret Service (`org.freedesktop.secrets` — GNOME Keyring, KWallet) on Linux,
+  the Windows Credential Manager on Windows and the Apple Keychain on macOS
+  (via the `keyring` crate). All keyring work runs on blocking threads, never
+  on the GTK main loop.
+- No keyring daemon (minimal/headless installs)? The session falls back to the
+  previous mode-0600 file (`$XDG_DATA_HOME/zalogtk/credentials.json`); a file
+  session migrates into the keyring automatically at the next successful login,
+  and the plain file is deleted once the keyring holds the secret.
+- An expired saved session is removed from both stores and falls back to the QR
+  flow with a clear message.
 
 ### Conversation sidebar
 
@@ -123,11 +129,18 @@ overlapping history pages, id-based and client-id-based deduplication, undo,
 per-conversation paging decisions (budget, exhaustion, failures, quiet pages,
 switching conversations during an in-flight request), reconnect policy bounds,
 receipt monotonicity, reaction add/replace/remove and removal no-ops, unread
-counting and mark-read, SQLite round trips (including receipts, reactions and
+counting and mark-read, session JSON round-trips and rejection of corrupted
+stored sessions, SQLite round trips (including receipts, reactions and
 the read cursor), idempotent writes, batch overlap, limits, thread isolation,
 cache deletion, migration reruns and never downgrading a newer database.
 
 ## Known limitations
+
+- The keyring is used when a Secret Service daemon (or platform equivalent) is
+  reachable; otherwise the session lives in the mode-0600 file. Keyring read
+  and write paths are exercised only against real systems, so specific
+  keyring daemons (KWallet's `org.freedesktop.secrets` implementation, locked
+  collections) may behave differently and are not covered by tests.
 
 - zca-rs has no per-conversation history API, so "load older messages of this
   conversation" spends global per-kind pages; conversations mostly inactive

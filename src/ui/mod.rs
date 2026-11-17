@@ -143,7 +143,8 @@ impl AppState {
             | UiEvent::QrScanned { .. }
             | UiEvent::QrFailed { .. }
             | UiEvent::SessionExpired
-            | UiEvent::SessionFailed { .. } => {
+            | UiEvent::SessionFailed { .. }
+            | UiEvent::LoginStatus { .. } => {
                 let needs_login = me.borrow().login.is_none();
                 if needs_login {
                     let app = me.borrow().app.clone();
@@ -183,6 +184,9 @@ impl AppState {
             }
             UiEvent::SessionFailed { reason } => {
                 st.login.as_ref().unwrap().set_error(format!("Login failed: {reason}"));
+            }
+            UiEvent::LoginStatus { text } => {
+                st.login.as_ref().unwrap().set_status(&text);
             }
             UiEvent::Contacts { friends, groups } => {
                 st.friends.extend(friends);

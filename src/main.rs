@@ -4,6 +4,7 @@ mod db;
 mod event;
 mod history;
 mod model;
+mod sessions;
 mod store;
 mod tasks;
 mod ui;
@@ -15,7 +16,7 @@ use gtk4::prelude::*;
 use gtk4::{glib, Application};
 
 use event::UiEvent;
-use store::{credentials_path, db_path};
+use store::db_path;
 
 const APP_ID: &str = "io.github.zalogtk";
 
@@ -60,22 +61,16 @@ fn main() -> glib::ExitCode {
             let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Message cache disabled: {err}") });
         }
 
-        // The login window shows up right away ("Loading QR…"/"Signing in…")
-        // and the tokio task fills it in as login events arrive. A window must
-        // exist before the first event, or the run loop quits early when
-        // activate returns.
-        let has_saved = credentials_path().exists();
-        let status = if has_saved { "Signing in…" } else { "Loading QR code…" };
-        state.borrow_mut().open_login(status);
+        // The login window shows up right away and the tokio task fills it
+        // in as login events arrive (keyring lookup, QR, signing in). A
+        // window must exist before the first event, or the run loop quits
+        // early when activate returns.
+        state.borrow_mut().open_login("Starting…");
 
         let tx_login = tx;
         let handle = runtime_handle.clone();
         handle.spawn(async move {
-            if has_saved {
-                tasks::login_with_saved(tx_login, shutdown_rx).await;
-            } else {
-                tasks::qr_login(tx_login, shutdown_rx).await;
-            }
+            tasks::login(tx_login, shutdown_rx).await;
         });
 
         let state_for_rx = state.clone();

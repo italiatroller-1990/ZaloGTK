@@ -7,7 +7,8 @@ use std::time::Duration;
 use zca_rust::{Client, Credentials, Event, ListenOptions, QrEvent, ReconnectPolicy, ThreadType};
 
 use crate::event::UiEvent;
-use crate::store::{credentials_path, downloads_dir};
+use crate::sessions;
+use crate::store::downloads_dir;
 
 /// How long the listener waits after its reconnect budget runs out before it
 /// opens one fresh connection (which re-arms the bounded retry budget).
@@ -23,27 +24,74 @@ fn reconnect_policy() -> ReconnectPolicy {
     }
 }
 
-/// Log in with the saved cookies, fall back to a QR login when there is
-/// none or when it is expired.
-pub async fn login_with_saved(
-    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let path = credentials_path();
-    if path.exists() {
-        match Credentials::load(&path) {
-            Ok(creds) => {
-                start_session(creds, tx, shutdown).await;
-                return;
+/// Log in however a stored session allows: from the OS keyring (Secret
+/// Service / Windows Credential Manager / Apple Keychain), from the legacy
+/// credentials file (migrated into the keyring when it is reachable), or with
+/// a QR login when nothing is stored.
+pub async fn login(tx: futures_channel::mpsc::UnboundedSender<UiEvent>, shutdown: tokio::sync::watch::Receiver<bool>) {
+    let loaded = match tokio::task::spawn_blocking(sessions::load).await {
+        Ok(inner) => inner,
+        Err(e) => Err(format!("{e}")),
+    };
+    match loaded {
+        Ok(Some((json, source))) => {
+            let _ = tx.unbounded_send(UiEvent::LoginStatus { text: "Signing in…".into() });
+            if source == sessions::Source::File {
+                migrate_to_keyring(&json, &tx).await;
             }
-            Err(e) => {
+            match sessions::from_json(&json) {
+                Ok(creds) => start_session(creds, tx, shutdown).await,
+                Err(e) => {
+                    let _ = tx.unbounded_send(UiEvent::Notice {
+                        text: format!("The stored session is unreadable ({e}); log in again by QR."),
+                    });
+                    qr_login(tx, shutdown).await;
+                }
+            }
+        }
+        Ok(None) => {
+            let _ = tx.unbounded_send(UiEvent::LoginStatus { text: "Loading QR code…".into() });
+            qr_login(tx, shutdown).await;
+        }
+        Err(e) => {
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not read the stored session ({e}); log in by QR."),
+            });
+            qr_login(tx, shutdown).await;
+        }
+    }
+}
+
+/// A session that lives only in the file moves into the keyring so it is
+/// stored encrypted going forward. Purely an improvement: failure keeps the
+/// file session working as it always has.
+async fn migrate_to_keyring(json: &str, tx: &futures_channel::mpsc::UnboundedSender<UiEvent>) {
+    let json = json.to_string();
+    if let Ok(Ok(sessions::Source::Keyring)) =
+        tokio::task::spawn_blocking(move || sessions::store(&json)).await
+    {
+        let _ = tx.unbounded_send(UiEvent::Notice { text: "Session moved into the system keyring.".into() });
+    }
+}
+
+/// Persist credentials through the keyring-first store, reporting failures.
+async fn persist_session(creds: &zca_rust::Credentials, tx: &futures_channel::mpsc::UnboundedSender<UiEvent>) {
+    match sessions::to_json(creds) {
+        Ok(json) => {
+            if let Err(e) = tokio::task::spawn_blocking(move || sessions::store(&json)).await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
+            {
                 let _ = tx.unbounded_send(UiEvent::Notice {
-                    text: format!("Could not read the saved session ({e}); log in by QR."),
+                    text: format!("Could not persist the session ({e}); it lasts this run only."),
                 });
             }
         }
+        Err(e) => {
+            let _ = tx
+                .unbounded_send(UiEvent::Notice { text: format!("Could not serialize the session ({e}).") });
+        }
     }
-    qr_login(tx, shutdown).await;
 }
 
 /// Run a QR login, then start a session with the fresh credentials.
@@ -64,14 +112,7 @@ pub async fn qr_login(
     .await;
 
     match result {
-        Ok(creds) => {
-            if let Err(e) = creds.save_private(credentials_path()) {
-                let _ = tx.unbounded_send(UiEvent::Notice {
-                    text: format!("Could not persist the session ({e}); it lasts this run only."),
-                });
-            }
-            start_session(creds, tx, shutdown).await;
-        }
+        Ok(creds) => start_session(creds, tx, shutdown).await,
         Err(e) => {
             let _ = tx.unbounded_send(UiEvent::QrFailed { reason: e.to_string() });
         }
@@ -88,6 +129,11 @@ pub async fn start_session(
     let client = match Client::from_credentials(creds).await {
         Ok(c) => c,
         Err(zca_rust::Error::Auth(_)) => {
+            // The stored session is dead: throw it away so the next run QRs
+            // immediately instead of trying the expired cookies first.
+            if let Err(e) = tokio::task::spawn_blocking(sessions::clear).await.unwrap_or_else(|e| Err(e.to_string())) {
+                let _ = tx.unbounded_send(UiEvent::Notice { text: format!("Could not remove the expired session ({e}).") });
+            }
             let _ = tx.unbounded_send(UiEvent::SessionExpired);
             return;
         }
@@ -99,7 +145,7 @@ pub async fn start_session(
 
     // Keep the cookies Zalo refreshed on login.
     if let Ok(fresh) = client.credentials() {
-        let _ = fresh.save_private(credentials_path());
+        persist_session(&fresh, &tx).await;
     }
 
     let _ = tx.unbounded_send(UiEvent::Ready {

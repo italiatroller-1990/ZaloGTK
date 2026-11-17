@@ -22,6 +22,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Local message cache (system SQLite via pkg-config, no bundled copy)
 rusqlite = { version = "0.37", default-features = false }
 serde_json = "1"
+keyring = { version = "4.2.0", features = ["apple-native-keyring-store"] }
 
 [profile.release]
 lto = "thin"

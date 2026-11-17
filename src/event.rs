@@ -15,6 +15,9 @@ pub enum UiEvent {
     /// A saved session existed but is expired/unusable; a QR login is needed.
     SessionExpired,
     SessionFailed { reason: String },
+    /// An update for the login window's status line (what the background
+    /// task is currently doing, e.g. keyring vs QR).
+    LoginStatus { text: String },
 
     // Contacts
     Contacts { friends: Vec<(String, String)>, groups: Vec<(String, String)> },
