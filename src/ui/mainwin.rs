@@ -3,20 +3,25 @@
 use std::collections::HashMap;
 
 use gtk4::prelude::*;
-use gtk4::{Align, ApplicationWindow, Button, Entry, Label, ListBox, Orientation, ScrolledWindow, Stack};
+use gtk4::{
+    Align, ApplicationWindow, Button, Entry, Label, ListBox, Orientation, ScrolledWindow, Stack,
+};
 use zca_rust::ThreadType;
+
+use crate::ui::chat_status::ChatStatusWidget;
 
 pub struct MainUi {
     pub conversations: ListBox,
     pub search: gtk4::SearchEntry,
     pub stack: Stack,
+    pub message_stack: Stack,
     pub chat_title: Label,
     pub messages: ListBox,
     pub message_scroll: ScrolledWindow,
     pub entry: Entry,
     pub send: Button,
     pub status: Label,
-    pub spinner: gtk4::Spinner,
+    pub chat_status: ChatStatusWidget,
 }
 
 impl MainUi {
@@ -38,7 +43,7 @@ impl MainUi {
         conversations.add_css_class("navigation-sidebar");
         let conv_scroll = scrolled(&conversations);
         conv_scroll.set_hexpand(false);
-        conv_scroll.set_size_request(260, -1);
+        conv_scroll.set_size_request(240, -1); // Slightly narrower for tiling WMs
 
         let sidebar_label = Label::new(Some("Chats"));
         sidebar_label.add_css_class("heading");
@@ -93,36 +98,34 @@ impl MainUi {
         composer.append(&entry2);
         composer.append(&send);
 
-        let chat = gtk4::Box::new(Orientation::Vertical, 0);
-        chat.append(&header);
-        chat.append(&message_scroll);
-        chat.append(&composer);
+        // Chat status widget for sync prompts
+        let chat_status = ChatStatusWidget::new();
+
+        // Message area stack: shows sync status or messages
+        let message_stack = Stack::new();
+        message_stack.set_vexpand(true);
+        message_stack.add_named(&chat_status.stack, Some("sync"));
+        message_stack.add_named(&message_scroll, Some("messages"));
+
+        // Chat container: header + message area + composer (always shown together)
+        let chat_area = gtk4::Box::new(Orientation::Vertical, 0);
+        chat_area.append(&header);
+        chat_area.append(&message_stack);
+        chat_area.append(&composer);
 
         let empty = Label::new(Some("Select a conversation"));
         empty.add_css_class("dim-label");
 
-        let spinner = gtk4::Spinner::new();
-        spinner.set_size_request(48, 48);
-        let loading = gtk4::Box::new(Orientation::Vertical, 12);
-        loading.set_valign(Align::Center);
-        loading.set_halign(Align::Center);
-        loading.append(&spinner);
-        loading.append(&Label::new(Some("Loading messages…")));
-
-        let empty_thread = Label::new(Some("No messages yet"));
-        empty_thread.add_css_class("dim-label");
-
+        // Main stack: shows empty or chat_area
         let stack = Stack::new();
         stack.set_vexpand(true);
         stack.add_named(&empty, Some("empty"));
-        stack.add_named(&loading, Some("loading"));
-        stack.add_named(&empty_thread, Some("no_messages"));
-        stack.add_named(&chat, Some("chat"));
+        stack.add_named(&chat_area, Some("chat"));
 
         let paned = gtk4::Paned::new(Orientation::Horizontal);
         paned.set_start_child(Some(&sidebar));
         paned.set_end_child(Some(&stack));
-        paned.set_position(280);
+        paned.set_position(260); // Match sidebar width for consistent layout
         paned.set_wide_handle(true);
         paned.set_vexpand(true);
 
@@ -136,13 +139,14 @@ impl MainUi {
             conversations,
             search,
             stack,
+            message_stack,
             chat_title,
             messages,
             message_scroll,
             entry,
             send,
             status,
-            spinner,
+            chat_status,
         }
     }
 
