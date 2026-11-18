@@ -98,11 +98,37 @@ pub enum UiEvent {
     ClearReplyingTo,
 
     // Sending attachments & stickers
+    /// A file was picked in the file dialog and passed the local checks.
     SendAttachment {
         path: std::path::PathBuf,
     },
+    /// An upload started (progress feedback on).
+    UploadStarted {
+        path: std::path::PathBuf,
+        label: String,
+    },
+    /// An upload finished, successfully or not (progress feedback off).
+    UploadDone {
+        path: std::path::PathBuf,
+        result: Result<String, String>,
+    },
     SendSticker(Box<zca_rust::Sticker>),
     StickerSearchResults(Vec<zca_rust::Sticker>),
+    StickerSearchFailed {
+        keyword: String,
+        reason: String,
+    },
+
+    // Group details panel
+    GroupInfoLoaded {
+        thread_id: String,
+        info: Box<zca_rust::GroupInfo>,
+        members: Vec<zca_rust::Member>,
+    },
+    GroupInfoFailed {
+        thread_id: String,
+        reason: String,
+    },
 
     // Loaded image bytes for a message bubble
     ImageLoaded {

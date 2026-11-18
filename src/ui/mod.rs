@@ -415,6 +415,32 @@ impl AppState {
                     }
                 }
             }
+            UiEvent::UploadStarted { path, label } => {
+                st.set_status(&format!("Uploading {label}: {}", path.display()));
+            }
+            UiEvent::UploadDone { path, result } => match result {
+                Ok(_) => st.set_status(&format!("Uploaded {}", path.display())),
+                Err(e) => st.set_status(&format!("Upload failed for {}: {e}", path.display())),
+            },
+            UiEvent::StickerSearchFailed { keyword, reason } => {
+                st.set_status(&format!("Sticker search for '{keyword}' failed: {reason}"));
+            }
+            UiEvent::GroupInfoLoaded {
+                thread_id,
+                info,
+                members,
+            } => {
+                st.set_status(&format!(
+                    "Group info loaded for {thread_id}: {} members",
+                    members.len()
+                ));
+                let _ = (info, members);
+            }
+            UiEvent::GroupInfoFailed { thread_id, reason } => {
+                st.set_status(&format!(
+                    "Failed to load group info for {thread_id}: {reason}"
+                ));
+            }
         }
     }
 
@@ -860,7 +886,8 @@ impl AppState {
     // ================= sidebar =================
 
     fn name_of(&self, thread_id: &str, thread_type: ThreadType, fallback: &str) -> String {
-        if !self.own_uid.is_empty() && thread_id == self.own_uid && thread_type == ThreadType::User {
+        if !self.own_uid.is_empty() && thread_id == self.own_uid && thread_type == ThreadType::User
+        {
             return "Cloud của tôi ☁️".to_string();
         }
         let map = match thread_type {
@@ -1107,7 +1134,10 @@ impl AppState {
         // (history filled older messages, or Undo removed one) re-render.
         let current_ids: HashSet<&str> = t.messages.iter().map(|m| m.msg_id.as_str()).collect();
         let needs_full = !same_chat
-            || self.chat_rendered.iter().any(|id| !current_ids.contains(id.as_str()))
+            || self
+                .chat_rendered
+                .iter()
+                .any(|id| !current_ids.contains(id.as_str()))
             || deco_sig(t, &self.chat_rendered) != self.chat_sig
             || match t
                 .messages
@@ -1308,15 +1338,7 @@ impl AppState {
                 reply_banner.set_visible(false);
             }
             (
-                entry,
-                selected,
-                ttype,
-                text,
-                tx,
-                rt,
-                client,
-                own_uid,
-                reply_to,
+                entry, selected, ttype, text, tx, rt, client, own_uid, reply_to,
             )
         };
         let (entry, tid, ttype, text, tx, rt, client, own_uid, reply_to) = payload;
@@ -1327,7 +1349,11 @@ impl AppState {
         let Some(client) = client else { return };
         rt.spawn(async move {
             let send_result = match reply_to.as_ref() {
-                Some(target) => client.send_quote(&tid, ttype, &text, &target.reference()).await,
+                Some(target) => {
+                    client
+                        .send_quote(&tid, ttype, &text, &target.reference())
+                        .await
+                }
                 None => client.send_text(&tid, ttype, &text).await,
             };
             match send_result {

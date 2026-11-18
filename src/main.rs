@@ -1,10 +1,13 @@
 //! ZaloGTK — an unofficial GTK4 client for Zalo, built on zca-rs.
 
+mod compose;
 mod db;
 mod event;
+mod groups;
 mod history;
 mod model;
 mod sessions;
+mod stickers;
 mod store;
 mod tasks;
 mod ui;

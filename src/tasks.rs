@@ -229,10 +229,14 @@ async fn listener_supervisor(
                     if !requested_initial_history {
                         requested_initial_history = true;
                         if client.history(ThreadType::User, None).await.is_err() {
-                            let _ = tx.unbounded_send(UiEvent::HistoryFailed { thread_type: ThreadType::User });
+                            let _ = tx.unbounded_send(UiEvent::HistoryFailed {
+                                thread_type: ThreadType::User,
+                            });
                         }
                         if client.history(ThreadType::Group, None).await.is_err() {
-                            let _ = tx.unbounded_send(UiEvent::HistoryFailed { thread_type: ThreadType::Group });
+                            let _ = tx.unbounded_send(UiEvent::HistoryFailed {
+                                thread_type: ThreadType::Group,
+                            });
                         }
                     }
                     UiEvent::Connected
