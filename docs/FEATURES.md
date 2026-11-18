@@ -110,6 +110,18 @@ Implementation details and the current feature/limitation list. The
 - The listener and its reconnect loop stop cleanly on application shutdown
   (watch channel), including during logout of an expired session.
 
+### Interactive features & message actions
+
+- **Right-click message menu**:
+  - Reaction picker (6 panel icons ❤️, 👍, 😆, 😮, 😭, 😡).
+  - **Reply ("Trả lời")**: Quotes the selected message with an in-composer preview banner; sending uses `client.send_quote()`.
+  - **Recall ("Thu hồi")**: On own messages, instantly sends an undo request (`client.undo()`) and recalls the message.
+  - **Copy text ("Sao chép")**: Copies text directly to the system clipboard.
+- **Attachment sending**: File chooser dialog attached to the composer paperclip button, uploading photos or files via `client.send_attachment()`.
+- **Sticker drawer & search**: Smiley button opens a sticker popover with real-time keyword search (`client.search_stickers()`) and click-to-send (`client.send_sticker()`).
+- **Cloud của tôi (My Cloud)**: A dedicated personal chat for notes and cross-device file storage permanently pinned at the top of the conversation list.
+- **Image Lightbox**: Clicking any photo in a conversation opens a focused viewer window with full zoom and inspection.
+
 ## Architecture
 
 - `zca-rs` — Zalo protocol and API integration (login, send, history, listener).

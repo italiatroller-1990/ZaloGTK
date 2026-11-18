@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    glib, Adjustment, Align, Button, Label, ListBoxRow, Orientation, Picture, Stack, Widget,
+    glib, Adjustment, Align, Button, Label, ListBoxRow, Orientation, Picture, ScrolledWindow,
+    Stack, Widget,
 };
 use zca_rust::{Client, ReactionIcon, ThreadType, ZaloMessage};
 
@@ -96,6 +97,8 @@ pub struct AppState {
     chat_sig: u64,
     /// True while the sidebar is being rebuilt (programmatic selection changes).
     suppress_selection: Arc<AtomicBool>,
+    /// Message currently being replied to, if any.
+    pub replying_to: Option<ZaloMessage>,
 }
 
 impl AppState {
@@ -134,6 +137,7 @@ impl AppState {
             chat_rendered: Vec::new(),
             chat_sig: 0,
             suppress_selection: Arc::new(AtomicBool::new(false)),
+            replying_to: None,
         }
     }
 
@@ -256,12 +260,157 @@ impl AppState {
                 st.refresh_chat();
             }
             UiEvent::Notice { text } => st.set_status(&text),
+            UiEvent::SetReplyingTo(m) => {
+                let sender = if m.is_self { "You" } else { &m.d_name };
+                let preview = preview_text(&m.content, m.is_self);
+                if let Some(main) = &st.main {
+                    main.reply_label
+                        .set_text(&format!("Replying to {sender}: {preview}"));
+                    main.reply_banner.set_visible(true);
+                }
+                st.replying_to = Some(*m);
+            }
+            UiEvent::ClearReplyingTo => {
+                st.replying_to = None;
+                if let Some(main) = &st.main {
+                    main.reply_banner.set_visible(false);
+                }
+            }
+            UiEvent::SendAttachment { path } => {
+                if let (Some(selected), Some(client)) = (st.selected.clone(), st.client.clone()) {
+                    if let Some(t) = st.threads.get(&selected) {
+                        let ttype = t.thread_type;
+                        let rt = st.rt.clone();
+                        let tx = st.tx.clone();
+                        let tid = selected.clone();
+                        rt.spawn(async move {
+                            let upload = zca_rust::Upload::path(&path);
+                            match client.send_attachment(&tid, ttype, upload, "").await {
+                                Ok(sent) => {
+                                    let _ = tx.unbounded_send(UiEvent::Notice {
+                                        text: format!("Sent file: {}", sent.file_name),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.unbounded_send(UiEvent::Notice {
+                                        text: format!("Upload failed: {e}"),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            UiEvent::SendSticker(sticker) => {
+                if let (Some(selected), Some(client)) = (st.selected.clone(), st.client.clone()) {
+                    if let Some(t) = st.threads.get(&selected) {
+                        let ttype = t.thread_type;
+                        let rt = st.rt.clone();
+                        let tx = st.tx.clone();
+                        let tid = selected.clone();
+                        let own_uid = st.own_uid.clone();
+                        rt.spawn(async move {
+                            match client.send_sticker(&tid, ttype, &sticker).await {
+                                Ok(sent) => {
+                                    if let Some(msg_id) = sent.msg_id.filter(|id| !id.is_empty()) {
+                                        let msg = ZaloMessage {
+                                            msg_id,
+                                            cli_msg_id: sent.client_id.to_string(),
+                                            uid_from: own_uid,
+                                            id_to: tid.clone(),
+                                            d_name: String::new(),
+                                            ts: chrono::Utc::now().timestamp_millis(),
+                                            msg_type: "chat.sticker".into(),
+                                            thread_id: tid.clone(),
+                                            thread_type: ttype,
+                                            is_self: true,
+                                            content: zca_rust::Content::Sticker(
+                                                zca_rust::StickerContent {
+                                                    id: Some(sticker.id),
+                                                    cat_id: Some(sticker.cate_id),
+                                                    kind: Some(sticker.kind as i64),
+                                                    url: Some(sticker.url.clone()),
+                                                    card: zca_rust::Card {
+                                                        title: None,
+                                                        description: None,
+                                                        href: None,
+                                                        hd: None,
+                                                        thumb: None,
+                                                        params: serde_json::Value::Null,
+                                                    },
+                                                },
+                                            ),
+                                            quote: None,
+                                            mentions: Vec::new(),
+                                            mentions_me: false,
+                                            ttl: 0,
+                                            property_ext: serde_json::Value::Null,
+                                            raw: sent.raw,
+                                        };
+                                        let _ = tx.unbounded_send(UiEvent::Message(Box::new(msg)));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.unbounded_send(UiEvent::Notice {
+                                        text: format!("Sticker send failed: {e}"),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            UiEvent::StickerSearchResults(stickers) => {
+                if let Some(main) = &st.main {
+                    while let Some(child) = main.sticker_grid.first_child() {
+                        main.sticker_grid.remove(&child);
+                    }
+                    for sticker in stickers {
+                        let btn = Button::new();
+                        btn.add_css_class("flat");
+                        if !sticker.url.is_empty() {
+                            let url = sticker.url.clone();
+                            let pic = Picture::new();
+                            pic.set_size_request(56, 56);
+                            btn.set_child(Some(&pic));
+                            let client = st.image_client.clone();
+                            let url_clone = url.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                if let Ok(resp) = client.get(&url_clone).send().await {
+                                    if let Ok(bytes) = resp.bytes().await {
+                                        let b = glib::Bytes::from_owned(bytes.to_vec());
+                                        if let Ok(tex) = gtk4::gdk::Texture::from_bytes(&b) {
+                                            pic.set_paintable(Some(&tex));
+                                        }
+                                    }
+                                }
+                            });
+                        } else {
+                            btn.set_label("🏷️");
+                        }
+                        let tx = st.tx.clone();
+                        let pop = main.sticker_popover.clone();
+                        let stk = sticker.clone();
+                        btn.connect_clicked(move |_| {
+                            let _ = tx.unbounded_send(UiEvent::SendSticker(Box::new(stk.clone())));
+                            pop.popdown();
+                        });
+                        main.sticker_grid.append(&btn);
+                    }
+                }
+            }
             UiEvent::ImageLoaded { msg_id, bytes } => {
                 if let Ok(texture) = gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
                 {
                     if let Some(rows) = st.image_rows.get(&msg_id) {
                         for pic in rows {
                             pic.set_paintable(Some(&texture));
+                            let tex_clone = texture.clone();
+                            let click = gtk4::GestureClick::new();
+                            click.connect_released(move |_, _, _, _| {
+                                open_lightbox(&tex_clone);
+                            });
+                            pic.add_controller(click);
                         }
                     }
                 }
@@ -711,6 +860,9 @@ impl AppState {
     // ================= sidebar =================
 
     fn name_of(&self, thread_id: &str, thread_type: ThreadType, fallback: &str) -> String {
+        if !self.own_uid.is_empty() && thread_id == self.own_uid && thread_type == ThreadType::User {
+            return "Cloud của tôi ☁️".to_string();
+        }
         let map = match thread_type {
             ThreadType::Group => &self.groups,
             ThreadType::User => &self.friends,
@@ -730,7 +882,7 @@ impl AppState {
         // Build the full sidebar model from pure state. The underlying contact
         // lists (`friends` / `groups`) and `threads` are never mutated here:
         // selection only updates `self.selected`, it never removes a contact.
-        let convs: Vec<Conversation> = Sidebar::build(
+        let mut convs: Vec<Conversation> = Sidebar::build(
             &self.friends,
             &self.groups,
             &self.threads,
@@ -748,6 +900,25 @@ impl AppState {
             unread: c.unread,
         })
         .collect();
+
+        if !self.own_uid.is_empty() {
+            if let Some(c) = convs.iter_mut().find(|c| c.thread_id == self.own_uid) {
+                c.name = "Cloud của tôi ☁️".to_string();
+            } else {
+                convs.insert(
+                    0,
+                    Conversation {
+                        thread_id: self.own_uid.clone(),
+                        thread_type: ThreadType::User,
+                        name: "Cloud của tôi ☁️".to_string(),
+                        last_ts: 0,
+                        preview: "Tin nhắn cá nhân & lưu trữ".to_string(),
+                        is_self: false,
+                        unread: 0,
+                    },
+                );
+            }
+        }
 
         self.convs = convs;
 
@@ -1116,7 +1287,7 @@ impl AppState {
     /// Send the text in the composer to the selected conversation.
     pub fn send_current(me: &Rc<RefCell<Self>>) {
         let payload = {
-            let s = me.borrow();
+            let mut s = me.borrow_mut();
             let Some(main) = &s.main else { return };
             let Some(selected) = s.selected.clone() else {
                 return;
@@ -1125,32 +1296,56 @@ impl AppState {
                 return;
             };
             let text = main.entry.text().to_string();
+            let entry = main.entry.clone();
+            let reply_banner = main.reply_banner.clone();
             let client = s.client.clone();
             let own_uid = s.own_uid.clone();
+            let tx = s.tx.clone();
+            let rt = s.rt.clone();
+            let ttype = t.thread_type;
+            let reply_to = s.replying_to.take();
+            if reply_to.is_some() {
+                reply_banner.set_visible(false);
+            }
             (
-                main.entry.clone(),
+                entry,
                 selected,
-                t.thread_type,
+                ttype,
                 text,
-                s.tx.clone(),
-                s.rt.clone(),
+                tx,
+                rt,
                 client,
                 own_uid,
+                reply_to,
             )
         };
-        let (entry, tid, ttype, text, tx, rt, client, own_uid) = payload;
+        let (entry, tid, ttype, text, tx, rt, client, own_uid, reply_to) = payload;
         if text.trim().is_empty() {
             return;
         }
         entry.set_text("");
         let Some(client) = client else { return };
         rt.spawn(async move {
-            match client.send_text(&tid, ttype, &text).await {
+            let send_result = match reply_to.as_ref() {
+                Some(target) => client.send_quote(&tid, ttype, &text, &target.reference()).await,
+                None => client.send_text(&tid, ttype, &text).await,
+            };
+            match send_result {
                 Ok(sent) => {
                     // Show our own message right away; the server echo dedupes
                     // against it in the ingest path (same msg id). Without an
                     // id we wait for the echo.
                     if let Some(msg_id) = sent.msg_id.filter(|id| !id.is_empty()) {
+                        let quote = reply_to.as_ref().map(|q| zca_rust::Quote {
+                            owner_id: Some(q.uid_from.clone()),
+                            from_name: Some(q.d_name.clone()),
+                            text: match &q.content {
+                                zca_rust::Content::Text(t) => Some(t.clone()),
+                                _ => None,
+                            },
+                            msg_id: Some(q.msg_id.clone()),
+                            cli_msg_id: Some(q.cli_msg_id.clone()),
+                        });
                         let msg = ZaloMessage {
                             msg_id,
                             cli_msg_id: sent.client_id.to_string(),
@@ -1163,7 +1358,7 @@ impl AppState {
                             thread_type: ttype,
                             is_self: true,
                             content: zca_rust::Content::Text(text),
-                            quote: None,
+                            quote,
                             mentions: Vec::new(),
                             mentions_me: false,
                             ttl: 0,
@@ -1215,7 +1410,19 @@ fn on_ready(me: &Rc<RefCell<AppState>>, client: Client, uid: String) {
 }
 
 fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
-    let (conv_list, entry, send, message_scroll, search) = {
+    let (
+        conv_list,
+        entry,
+        send,
+        message_scroll,
+        search,
+        attachment_btn,
+        sticker_btn,
+        sticker_popover,
+        sticker_search,
+        reply_close,
+        window,
+    ) = {
         let s = me.borrow();
         let m = s.main.as_ref().expect("main window ready");
         (
@@ -1224,6 +1431,12 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
             m.send.clone(),
             m.message_scroll.clone(),
             m.search.clone(),
+            m.attachment_btn.clone(),
+            m.sticker_btn.clone(),
+            m.sticker_popover.clone(),
+            m.sticker_search.clone(),
+            m.reply_close.clone(),
+            m.window.clone(),
         )
     };
 
@@ -1271,6 +1484,73 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
 
     let me_send = me.clone();
     send.connect_clicked(move |_| AppState::send_current(&me_send));
+
+    // Attachment dialog: send image or file
+    let me_attach = me.clone();
+    let win_attach = window.clone();
+    attachment_btn.connect_clicked(move |_| {
+        let me_attach = me_attach.clone();
+        let dialog = gtk4::FileDialog::builder()
+            .title("Send File or Photo")
+            .modal(true)
+            .build();
+        let win_clone = win_attach.clone();
+        dialog.open(Some(&win_clone), gtk4::gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res {
+                if let Some(path) = file.path() {
+                    let tx = me_attach.borrow().tx.clone();
+                    let _ = tx.unbounded_send(UiEvent::SendAttachment { path });
+                }
+            }
+        });
+    });
+
+    // Cancel replying
+    let me_reply_close = me.clone();
+    reply_close.connect_clicked(move |_| {
+        let mut s = me_reply_close.borrow_mut();
+        s.replying_to = None;
+        if let Some(main) = &s.main {
+            main.reply_banner.set_visible(false);
+        }
+    });
+
+    // Sticker popover & search
+    let pop = sticker_popover.clone();
+    let me_stk = me.clone();
+    sticker_btn.connect_clicked(move |_| {
+        pop.popup();
+        let (client, rt, tx) = {
+            let st = me_stk.borrow();
+            (st.client.clone(), st.rt.clone(), st.tx.clone())
+        };
+        if let Some(client) = client {
+            rt.spawn(async move {
+                if let Ok(stickers) = client.search_stickers("").await {
+                    let _ = tx.unbounded_send(UiEvent::StickerSearchResults(stickers));
+                }
+            });
+        }
+    });
+
+    let me_stk_search = me.clone();
+    sticker_search.connect_search_changed(move |s| {
+        let kw = s.text().to_string();
+        let me_search = me_stk_search.clone();
+        gtk4::glib::idle_add_local_once(move || {
+            let (client, rt, tx) = {
+                let st = me_search.borrow();
+                (st.client.clone(), st.rt.clone(), st.tx.clone())
+            };
+            if let Some(client) = client {
+                rt.spawn(async move {
+                    if let Ok(stickers) = client.search_stickers(&kw).await {
+                        let _ = tx.unbounded_send(UiEvent::StickerSearchResults(stickers));
+                    }
+                });
+            }
+        });
+    });
 
     // Sidebar search filters the conversation list as you type.
     let me_search = me.clone();
@@ -1533,10 +1813,9 @@ fn message_row(
         root.append(&pills);
     }
 
-    // Right-click opens the reaction picker (when we have a client). The
-    // picker lives as long as the row: it is parented to it and dies with it.
+    // Right-click opens the message menu (reactions, reply, recall).
     if let Some(client) = ctx.client.clone() {
-        let picker = reaction_picker(ctx, &m.msg_id, &m.cli_msg_id, client);
+        let picker = reaction_picker(ctx, m, client);
         picker.set_parent(&root);
         let gesture = gtk4::GestureClick::new();
         gesture.set_button(3);
@@ -1550,12 +1829,21 @@ fn message_row(
     (root.upcast(), images, saves)
 }
 
-/// The right-click reaction picker: the six panel icons plus "Remove".
-fn reaction_picker(ctx: &RowCtx, msg_id: &str, cli_msg_id: &str, client: Client) -> gtk4::Popover {
+/// The right-click reaction and action picker (reactions, reply, copy, recall).
+fn reaction_picker(ctx: &RowCtx, m: &ZaloMessage, client: Client) -> gtk4::Popover {
     let pop = gtk4::Popover::new();
     pop.set_autohide(true);
-    let row = gtk4::Box::new(Orientation::Horizontal, 2);
+
+    let container = gtk4::Box::new(Orientation::Vertical, 6);
+    container.set_margin_top(6);
+    container.set_margin_bottom(6);
+    container.set_margin_start(6);
+    container.set_margin_end(6);
+
+    let reaction_row = gtk4::Box::new(Orientation::Horizontal, 2);
     let client_panel = client.clone();
+    let msg_id = &m.msg_id;
+    let cli_msg_id = &m.cli_msg_id;
     for (code, emoji) in REACTION_PANEL {
         let label = Button::new();
         label.set_label(emoji);
@@ -1568,8 +1856,8 @@ fn reaction_picker(ctx: &RowCtx, msg_id: &str, cli_msg_id: &str, client: Client)
         let tx = ctx.tx.clone();
         let rt = ctx.rt.clone();
         let client = client_panel.clone();
+        let pop_close = pop.clone();
         label.connect_clicked(move |_| {
-            // Clones: the button may be clicked repeatedly.
             let (client, tid, msg, cli, tx) = (
                 client.clone(),
                 tid.clone(),
@@ -1581,21 +1869,25 @@ fn reaction_picker(ctx: &RowCtx, msg_id: &str, cli_msg_id: &str, client: Client)
             rt.spawn(async move {
                 send_reaction(&client, &tid, ttype, &msg, &cli, &icon, tx).await;
             });
+            pop_close.popdown();
         });
-        row.append(&label);
+        reaction_row.append(&label);
     }
     let remove = Button::new();
-    remove.set_label("Remove");
+    remove.set_label("✕");
     remove.add_css_class("flat");
+    remove.set_tooltip_text(Some("Remove reaction"));
     let tid = ctx.thread_id.to_string();
     let ttype = ctx.thread_type;
     let msg = msg_id.to_string();
     let cli = cli_msg_id.to_string();
     let tx = ctx.tx.clone();
     let rt = ctx.rt.clone();
+    let pop_close = pop.clone();
+    let client_remove = client.clone();
     remove.connect_clicked(move |_| {
         let (client, tid, msg, cli, tx) = (
-            client.clone(),
+            client_remove.clone(),
             tid.clone(),
             msg.clone(),
             cli.clone(),
@@ -1604,11 +1896,91 @@ fn reaction_picker(ctx: &RowCtx, msg_id: &str, cli_msg_id: &str, client: Client)
         rt.spawn(async move {
             send_reaction(&client, &tid, ttype, &msg, &cli, &ReactionIcon::None, tx).await;
         });
+        pop_close.popdown();
     });
-    row.append(&remove);
-    let scroll = gtk4::ScrolledWindow::new();
-    scroll.set_child(Some(&row));
-    pop.set_child(Some(&scroll));
+    reaction_row.append(&remove);
+    container.append(&reaction_row);
+
+    // Separator
+    let sep = gtk4::Separator::new(Orientation::Horizontal);
+    container.append(&sep);
+
+    // Action buttons list
+    let actions = gtk4::Box::new(Orientation::Vertical, 2);
+
+    // Reply action
+    let reply_btn = Button::with_label("Reply (Trả lời)");
+    reply_btn.add_css_class("flat");
+    reply_btn.set_halign(Align::Fill);
+    let tx_reply = ctx.tx.clone();
+    let m_reply = m.clone();
+    let pop_reply = pop.clone();
+    reply_btn.connect_clicked(move |_| {
+        let _ = tx_reply.unbounded_send(UiEvent::SetReplyingTo(Box::new(m_reply.clone())));
+        pop_reply.popdown();
+    });
+    actions.append(&reply_btn);
+
+    // Copy text action
+    if let zca_rust::Content::Text(text) = &m.content {
+        let copy_btn = Button::with_label("Copy text");
+        copy_btn.add_css_class("flat");
+        copy_btn.set_halign(Align::Fill);
+        let t = text.clone();
+        let pop_copy = pop.clone();
+        copy_btn.connect_clicked(move |_| {
+            if let Some(display) = gtk4::gdk::Display::default() {
+                display.clipboard().set_text(&t);
+            }
+            pop_copy.popdown();
+        });
+        actions.append(&copy_btn);
+    }
+
+    // Recall action (only for our own messages)
+    if m.is_self {
+        let recall_btn = Button::with_label("Recall (Thu hồi)");
+        recall_btn.add_css_class("flat");
+        recall_btn.add_css_class("destructive-action");
+        recall_btn.set_halign(Align::Fill);
+        let client_undo = client.clone();
+        let tid_undo = ctx.thread_id.to_string();
+        let ttype_undo = ctx.thread_type;
+        let msg_undo = msg_id.to_string();
+        let cli_undo = cli_msg_id.to_string();
+        let tx_undo = ctx.tx.clone();
+        let rt_undo = ctx.rt.clone();
+        let pop_undo = pop.clone();
+        recall_btn.connect_clicked(move |_| {
+            let (client, tid, msg, cli, tx) = (
+                client_undo.clone(),
+                tid_undo.clone(),
+                msg_undo.clone(),
+                cli_undo.clone(),
+                tx_undo.clone(),
+            );
+            rt_undo.spawn(async move {
+                match client.undo(&tid, ttype_undo, &msg, &cli).await {
+                    Ok(()) => {
+                        let _ = tx.unbounded_send(UiEvent::Undo {
+                            thread_id: tid,
+                            msg_id: Some(msg),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.unbounded_send(UiEvent::Notice {
+                            text: format!("Recall failed: {e}"),
+                        });
+                    }
+                }
+            });
+            pop_undo.popdown();
+        });
+        actions.append(&recall_btn);
+    }
+
+    container.append(&actions);
+    pop.set_child(Some(&container));
     pop
 }
 
@@ -1662,6 +2034,19 @@ fn message_label(text: &str) -> Label {
     label.set_selectable(true);
     label.set_max_width_chars(60);
     label
+}
+
+fn open_lightbox(texture: &gtk4::gdk::Texture) {
+    let win = gtk4::Window::builder()
+        .title("Photo")
+        .default_width(700)
+        .default_height(500)
+        .build();
+    let pic = Picture::for_paintable(texture);
+    pic.set_can_shrink(true);
+    let scroll = ScrolledWindow::builder().child(&pic).build();
+    win.set_child(Some(&scroll));
+    win.present();
 }
 
 fn add_picture(container: &gtk4::Box, size: i32) -> Picture {

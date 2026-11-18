@@ -93,6 +93,17 @@ pub enum UiEvent {
         messages: Vec<crate::db::StoredMessage>,
     },
 
+    // Reply and composer controls
+    SetReplyingTo(Box<ZaloMessage>),
+    ClearReplyingTo,
+
+    // Sending attachments & stickers
+    SendAttachment {
+        path: std::path::PathBuf,
+    },
+    SendSticker(Box<zca_rust::Sticker>),
+    StickerSearchResults(Vec<zca_rust::Sticker>),
+
     // Loaded image bytes for a message bubble
     ImageLoaded {
         msg_id: String,
