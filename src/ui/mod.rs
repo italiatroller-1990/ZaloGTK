@@ -68,6 +68,9 @@ pub struct AppState {
     search: String,
     image_client: reqwest::Client,
     image_requests: HashSet<String>,
+    /// Downloaded image textures, keyed by "msg_id:url". Survives chat
+    /// rebuilds so returning to a conversation shows images instantly.
+    image_cache: HashMap<String, gtk4::gdk::Texture>,
     /// Picture widgets of the currently displayed chat, by msg id.
     image_rows: HashMap<String, Vec<Picture>>,
     /// "Save" buttons of the currently displayed chat, by msg id.
@@ -127,6 +130,7 @@ impl AppState {
             search: String::new(),
             image_client: reqwest::Client::new(),
             image_requests: HashSet::new(),
+            image_cache: HashMap::new(),
             image_rows: HashMap::new(),
             save_buttons: HashMap::new(),
             history: HistoryStore::default(),
@@ -276,6 +280,25 @@ impl AppState {
                     main.reply_banner.set_visible(false);
                 }
             }
+            UiEvent::SendSucceeded { text } => {
+                if let Some(main) = &st.main {
+                    // Only clear if the composer still holds the sent text;
+                    // the user may have typed something new while sending.
+                    if main.entry.text() == text {
+                        main.entry.set_text("");
+                    }
+                }
+            }
+            UiEvent::SendFailed { draft, reason } => {
+                if let Some(main) = &st.main {
+                    // Restore the draft only if the composer is empty (user
+                    // hasn't typed anything newer).
+                    if main.entry.text().is_empty() {
+                        main.entry.set_text(&draft);
+                    }
+                }
+                st.set_status(&format!("Send failed: {reason}"));
+            }
             UiEvent::SendAttachment { path } => {
                 if let (Some(selected), Some(client)) = (st.selected.clone(), st.client.clone()) {
                     if let Some(t) = st.threads.get(&selected) {
@@ -399,9 +422,13 @@ impl AppState {
                     }
                 }
             }
-            UiEvent::ImageLoaded { msg_id, bytes } => {
+            UiEvent::ImageLoaded { msg_id, url, bytes } => {
                 if let Ok(texture) = gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
                 {
+                    // Cache the texture so chat rebuilds can reuse it even
+                    // after the original Picture widgets are gone.
+                    let key = format!("{msg_id}:{url}");
+                    st.image_cache.insert(key, texture.clone());
                     if let Some(rows) = st.image_rows.get(&msg_id) {
                         for pic in rows {
                             pic.set_paintable(Some(&texture));
@@ -414,6 +441,15 @@ impl AppState {
                         }
                     }
                 }
+            }
+            UiEvent::ImageFailed {
+                msg_id,
+                url,
+                reason,
+            } => {
+                // Untrack the failed request so a rebuild can retry it.
+                st.image_requests.remove(&format!("{msg_id}:{url}"));
+                st.set_status(&format!("Image load failed: {reason}"));
             }
             UiEvent::UploadStarted { path, label } => {
                 st.set_status(&format!("Uploading {label}: {}", path.display()));
@@ -1192,7 +1228,18 @@ impl AppState {
             list.append(&row);
             self.chat_rendered.push(m.msg_id.clone());
             for (pic, url) in images {
-                if self.image_requests.insert(format!("{}:{}", m.msg_id, url)) {
+                let key = format!("{}:{}", m.msg_id, url);
+                // Reuse a cached texture immediately; only fetch when neither
+                // cached nor already in flight.
+                if let Some(texture) = self.image_cache.get(&key) {
+                    pic.set_paintable(Some(texture));
+                    let tex_clone = texture.clone();
+                    let click = gtk4::GestureClick::new();
+                    click.connect_released(move |_, _, _, _| {
+                        open_lightbox(&tex_clone);
+                    });
+                    pic.add_controller(click);
+                } else if self.image_requests.insert(key) {
                     let client = self.image_client.clone();
                     let tx = self.tx.clone();
                     self.rt
@@ -1345,7 +1392,8 @@ impl AppState {
         if text.trim().is_empty() {
             return;
         }
-        entry.set_text("");
+        // Don't clear the entry yet: only clear after a successful send so a
+        // failure doesn't destroy the draft.
         let Some(client) = client else { return };
         rt.spawn(async move {
             let send_result = match reply_to.as_ref() {
@@ -1358,6 +1406,8 @@ impl AppState {
             };
             match send_result {
                 Ok(sent) => {
+                    // Clear the composer only now that the send succeeded.
+                    let _ = tx.unbounded_send(UiEvent::SendSucceeded { text: text.clone() });
                     // Show our own message right away; the server echo dedupes
                     // against it in the ingest path (same msg id). Without an
                     // id we wait for the echo.
@@ -1395,8 +1445,10 @@ impl AppState {
                     }
                 }
                 Err(e) => {
-                    let _ = tx.unbounded_send(UiEvent::Notice {
-                        text: format!("Send failed: {e}"),
+                    // Restore the draft if the user hasn't typed anything newer.
+                    let _ = tx.unbounded_send(UiEvent::SendFailed {
+                        draft: text,
+                        reason: e.to_string(),
                     });
                 }
             }

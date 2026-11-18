@@ -336,8 +336,13 @@ async fn contacts_task(client: Client, tx: futures_channel::mpsc::UnboundedSende
     let _ = tx.unbounded_send(UiEvent::Contacts { friends, groups });
 }
 
+/// Maximum image download size (8 MiB). Images larger than this are refused
+/// to avoid buffering huge responses in memory.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Download an image / sticker / GIF thumb for a message bubble. The result
 /// is shown in the row that asked for it (dropped if the view moved on).
+/// Failures are reported so the request can be untracked and retried.
 pub async fn fetch_image(
     client: reqwest::Client,
     url: String,
@@ -345,24 +350,56 @@ pub async fn fetch_image(
     tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
 ) {
     let result = async {
-        let bytes = client
+        let resp = client
             .get(&url)
             .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        Ok::<Vec<u8>, reqwest::Error>(bytes.to_vec())
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        // Enforce a size cap: check Content-Length first, then stream with a
+        // hard limit so chunked responses cannot bypass it.
+        if let Some(len) = resp.content_length() {
+            if len > MAX_IMAGE_BYTES {
+                return Err(format!("image too large: {len} bytes"));
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            buf.extend_from_slice(&chunk);
+            if buf.len() as u64 > MAX_IMAGE_BYTES {
+                return Err(format!("image exceeds {MAX_IMAGE_BYTES} bytes"));
+            }
+        }
+        Ok::<Vec<u8>, String>(buf)
     }
     .await;
 
-    if let Ok(bytes) = result {
-        let _ = tx.unbounded_send(UiEvent::ImageLoaded { msg_id, bytes });
+    match result {
+        Ok(bytes) => {
+            let _ = tx.unbounded_send(UiEvent::ImageLoaded { msg_id, url, bytes });
+        }
+        Err(e) => {
+            let _ = tx.unbounded_send(UiEvent::ImageFailed {
+                msg_id,
+                url,
+                reason: e,
+            });
+        }
     }
 }
 
+/// Maximum attachment download size (256 MiB). Larger files are refused to
+/// avoid filling memory / disk with a single huge response.
+pub const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Save an attachment (file / video / audio) into the user's download
 /// folder. The database is not involved: zca-rs gives the direct URL.
+/// Streams to disk with a size cap and uses exclusive file creation to
+/// avoid filename collisions between concurrent downloads.
 pub async fn save_attachment(
     client: reqwest::Client,
     url: String,
@@ -386,39 +423,96 @@ pub async fn save_attachment(
                 }
             })
             .collect();
-        let mut path = dir.join(if safe.is_empty() {
+        let base = if safe.is_empty() {
             "attachment".to_string()
         } else {
             safe
-        });
-        // Never overwrite: number duplicate downloads.
-        let stem = path.file_stem().map(|s| s.to_os_string());
-        let ext = path.extension().map(|s| s.to_os_string());
-        let mut n = 1u32;
-        while tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            let mut name = stem.clone().unwrap_or_else(|| "attachment".into());
-            name.push(format!(" ({n})"));
-            if let Some(ext) = &ext {
-                name.push(".");
-                name.push(ext);
-            }
-            path.set_file_name(name);
-            n += 1;
-        }
-        let bytes = client
+        };
+        let stem = std::path::Path::new(&base)
+            .file_stem()
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| "attachment".into());
+        let ext = std::path::Path::new(&base)
+            .extension()
+            .map(|s| s.to_os_string());
+
+        let resp = client
             .get(&url)
             .send()
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .bytes()
-            .await
             .map_err(|e| e.to_string())?;
-        tokio::fs::write(&path, &bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(path)
+        // Check Content-Length first for an early refusal.
+        if let Some(len) = resp.content_length() {
+            if len > MAX_ATTACHMENT_BYTES {
+                return Err(format!(
+                    "attachment too large: {len} bytes (limit {MAX_ATTACHMENT_BYTES})"
+                ));
+            }
+        }
+
+        // Try exclusive creation with numbered fallbacks to avoid races.
+        use futures_util::StreamExt;
+        let mut stream = resp.bytes_stream();
+        let mut last_err: Option<String> = None;
+        for n in 0..100u32 {
+            let mut name = stem.clone();
+            if n > 0 {
+                name.push(format!(" ({n})"));
+            }
+            if let Some(ext) = &ext {
+                name.push(".");
+                name.push(ext);
+            }
+            let path = dir.join(&name);
+            let file = match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .await
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            // Stream to disk with a hard size cap.
+            let mut writer = tokio::io::BufWriter::new(file);
+            let mut total: u64 = 0;
+            let mut stream_err: Option<String> = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        total += bytes.len() as u64;
+                        if total > MAX_ATTACHMENT_BYTES {
+                            stream_err =
+                                Some(format!("attachment exceeds {MAX_ATTACHMENT_BYTES} bytes"));
+                            break;
+                        }
+                        if let Err(e) =
+                            tokio::io::AsyncWriteExt::write_all(&mut writer, &bytes).await
+                        {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        stream_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            let flush_res = tokio::io::AsyncWriteExt::flush(&mut writer)
+                .await
+                .map_err(|e| e.to_string());
+            if let Some(e) = stream_err.or(flush_res.err()) {
+                // Clean up the partial file.
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(e);
+            }
+            return Ok(path);
+        }
+        Err(last_err.unwrap_or_else(|| "could not find a free filename".to_string()))
     }
     .await;
 

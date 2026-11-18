@@ -96,6 +96,15 @@ pub enum UiEvent {
     // Reply and composer controls
     SetReplyingTo(Box<ZaloMessage>),
     ClearReplyingTo,
+    /// A text send succeeded; the composer can be cleared.
+    SendSucceeded {
+        text: String,
+    },
+    /// A text send failed; restore the draft if the composer is unchanged.
+    SendFailed {
+        draft: String,
+        reason: String,
+    },
 
     // Sending attachments & stickers
     /// A file was picked in the file dialog and passed the local checks.
@@ -133,7 +142,15 @@ pub enum UiEvent {
     // Loaded image bytes for a message bubble
     ImageLoaded {
         msg_id: String,
+        url: String,
         bytes: Vec<u8>,
+    },
+    /// An image download failed; the request is removed from tracking so it
+    /// can be retried when the row is rebuilt.
+    ImageFailed {
+        msg_id: String,
+        url: String,
+        reason: String,
     },
     /// An attachment was saved to disk.
     FileSaved {

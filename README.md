@@ -35,9 +35,9 @@ Early development. Working today:
 
 - QR-code login shown in-app, and persistent sessions in the OS keyring
   (Secret Service on Linux, Windows Credential Manager, Apple Keychain), with
-  an encrypted-at-rest fallback of `~/.local/share/zalogtk/credentials.json`
-  (mode 0600) when no keyring daemon runs; file sessions migrate into the
-  keyring automatically
+  a plaintext fallback file at `~/.local/share/zalogtk/credentials.json`
+  protected by filesystem permissions (mode 0600) when no keyring daemon runs;
+  file sessions migrate into the keyring automatically
 - Conversation sidebar (recent chats, friends and groups) with single-click selection
 - Per-conversation history state (own cursor, quiet-page and failure tracking, global
   type budget) with independent paging, deduplication and overlapping-page merging
