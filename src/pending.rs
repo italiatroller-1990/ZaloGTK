@@ -1,0 +1,282 @@
+//! Pending composer attachments (clipboard images) and the pure rules around
+//! them: which clipboard mime types count as an image, what file name an image
+//! is sent under, size caps and the pending list itself. No GTK here —
+//! everything is unit-testable without a display.
+
+/// Hard cap when reading an image off the clipboard (32 MiB). Larger payloads
+/// are refused before they are buffered, so a huge clipboard cannot stall the
+/// UI or exhaust memory.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Clipboard mime types we accept as images, in the order we prefer them.
+/// PNG and JPEG are the guaranteed ones (every GDK image loader handles them);
+/// WebP is included because Zalo sends WebP photos and GDK ships a WebP
+/// loader on most distros.
+pub const CLIPBOARD_IMAGE_MIMES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
+
+/// Pick the best clipboard image mime type out of the formats the clipboard
+/// advertises. `available` is the clipboard's mime type list. Returns the
+/// first of [`CLIPBOARD_IMAGE_MIMES`] that is present, or `None` when the
+/// clipboard holds no image (then a normal text paste must happen instead).
+pub fn clipboard_image_mime(available: &[String]) -> Option<&'static str> {
+    CLIPBOARD_IMAGE_MIMES
+        .iter()
+        .copied()
+        .find(|m| available.iter().any(|a| a.eq_ignore_ascii_case(m)))
+}
+
+/// The file name a clipboard image is uploaded under. The extension picks the
+/// upload kind in zca-rs (`png`/`jpeg`/`webp` are all photos), so it must
+/// match the actual mime type.
+pub fn clipboard_image_name(mime: &str) -> String {
+    let lower = mime.to_ascii_lowercase();
+    let ext = match lower.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        other => {
+            // Unknown image type: keep the subtype if it looks like an
+            // extension, otherwise fall back to png (the bytes are decoded
+            // by GDK anyway; the name only steers the upload kind).
+            let sub = other.rsplit('/').next().unwrap_or("png");
+            if !sub.is_empty()
+                && sub
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '+')
+            {
+                sub
+            } else {
+                "png"
+            }
+        }
+    };
+    format!("clipboard.{ext}")
+}
+
+/// Lifecycle of one pending attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingState {
+    /// Read from the clipboard, waiting to be sent.
+    Ready,
+    /// Upload in flight.
+    Uploading,
+    /// The last upload attempt failed; the item stays so it can be retried or
+    /// removed manually.
+    Failed(String),
+}
+
+/// One image waiting in the composer.
+#[derive(Debug, Clone)]
+pub struct PendingAttachment {
+    pub id: u64,
+    /// File name the upload is sent under (extension picks the kind).
+    pub name: String,
+    /// Clipboard mime type the bytes came in as.
+    pub mime: String,
+    /// The raw image bytes, kept until the upload succeeds or the item is
+    /// removed — no temporary file is written.
+    pub bytes: Vec<u8>,
+    pub state: PendingState,
+}
+
+/// The composer's pending attachment list: insertion order, unique ids,
+/// capped length. Pure data.
+#[derive(Debug, Default)]
+pub struct PendingList {
+    items: Vec<PendingAttachment>,
+    next_id: u64,
+    max_items: usize,
+}
+
+impl PendingList {
+    pub fn new(max_items: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+            max_items: max_items.max(1),
+        }
+    }
+
+    /// Add a clipboard image. Refused when the list is full or the payload is
+    /// over the hard cap; the id of the new item is returned on success.
+    pub fn add(&mut self, name: String, mime: String, bytes: Vec<u8>) -> Result<u64, String> {
+        if self.items.len() >= self.max_items {
+            return Err(format!(
+                "At most {} attachments can be pending",
+                self.max_items
+            ));
+        }
+        if bytes.is_empty() {
+            return Err("The clipboard image is empty".into());
+        }
+        if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+            return Err(format!(
+                "The clipboard image is {} MiB, over the {} MiB limit",
+                bytes.len() / (1024 * 1024),
+                MAX_CLIPBOARD_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(PendingAttachment {
+            id,
+            name,
+            mime,
+            bytes,
+            state: PendingState::Ready,
+        });
+        Ok(id)
+    }
+
+    /// Remove an item (its remove button). True when it existed.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|a| a.id != id);
+        self.items.len() != before
+    }
+
+    /// Mark an item uploading / failed / ready again.
+    pub fn set_state(&mut self, id: u64, state: PendingState) -> bool {
+        match self.items.iter_mut().find(|a| a.id == id) {
+            Some(a) => {
+                a.state = state;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn get(&self, id: u64) -> Option<&PendingAttachment> {
+        self.items.iter().find(|a| a.id == id)
+    }
+
+    pub fn items(&self) -> &[PendingAttachment] {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Ids of the items that still need sending (ready or previously failed).
+    pub fn unsent_ids(&self) -> Vec<u64> {
+        self.items
+            .iter()
+            .filter(|a| !matches!(a.state, PendingState::Uploading))
+            .map(|a| a.id)
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mimes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn image_mime_prefers_png_then_jpeg_then_webp() {
+        assert_eq!(
+            clipboard_image_mime(&mimes(&["text/plain", "image/jpeg", "image/png"])),
+            Some("image/png")
+        );
+        assert_eq!(
+            clipboard_image_mime(&mimes(&["text/html", "image/jpeg"])),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            clipboard_image_mime(&mimes(&["image/webp", "text/plain"])),
+            Some("image/webp")
+        );
+        // Case-insensitive match.
+        assert_eq!(
+            clipboard_image_mime(&mimes(&["IMAGE/PNG"])),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn text_only_clipboard_has_no_image_mime() {
+        assert_eq!(
+            clipboard_image_mime(&mimes(&["text/plain", "UTF8_STRING"])),
+            None
+        );
+        assert_eq!(clipboard_image_mime(&mimes(&[])), None);
+        assert_eq!(
+            clipboard_image_mime(&mimes(&["text/html", "text/uri-list"])),
+            None,
+            "a copied link is not an image"
+        );
+    }
+
+    #[test]
+    fn clipboard_name_matches_mime_extension() {
+        assert_eq!(clipboard_image_name("image/png"), "clipboard.png");
+        assert_eq!(clipboard_image_name("image/jpeg"), "clipboard.jpg");
+        assert_eq!(clipboard_image_name("image/jpg"), "clipboard.jpg");
+        assert_eq!(clipboard_image_name("image/webp"), "clipboard.webp");
+        assert_eq!(
+            clipboard_image_name("image/x-unknown"),
+            "clipboard.x-unknown"
+        );
+        assert_eq!(clipboard_image_name("image/"), "clipboard.png");
+    }
+
+    #[test]
+    fn pending_list_adds_removes_and_caps() {
+        let mut l = PendingList::new(2);
+        let a = l
+            .add("clipboard.png".into(), "image/png".into(), vec![1, 2, 3])
+            .unwrap();
+        let b = l
+            .add("clipboard.jpg".into(), "image/jpeg".into(), vec![4])
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(l.len(), 2);
+        assert!(
+            l.add("c.png".into(), "image/png".into(), vec![5]).is_err(),
+            "cap reached"
+        );
+        assert!(l.remove(a));
+        assert!(!l.remove(a), "already gone");
+        assert_eq!(l.len(), 1);
+        assert!(
+            l.add("c.png".into(), "image/png".into(), vec![5]).is_ok(),
+            "room again"
+        );
+    }
+
+    #[test]
+    fn pending_list_rejects_empty_and_oversize() {
+        let mut l = PendingList::new(4);
+        assert!(l.add("c.png".into(), "image/png".into(), vec![]).is_err());
+        let big = vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES as usize + 1];
+        let err = l.add("c.png".into(), "image/png".into(), big).unwrap_err();
+        assert!(err.contains("over the"), "{err}");
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn unsent_ids_skip_uploading_items() {
+        let mut l = PendingList::new(4);
+        let a = l.add("a.png".into(), "image/png".into(), vec![1]).unwrap();
+        let b = l.add("b.png".into(), "image/png".into(), vec![2]).unwrap();
+        let c = l.add("c.png".into(), "image/png".into(), vec![3]).unwrap();
+        l.set_state(b, PendingState::Uploading);
+        l.set_state(c, PendingState::Failed("boom".into()));
+        assert_eq!(l.unsent_ids(), vec![a, c]);
+        assert!(l.set_state(999, PendingState::Ready) == false);
+        l.clear();
+        assert!(l.is_empty());
+    }
+}

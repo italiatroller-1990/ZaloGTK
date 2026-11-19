@@ -22,6 +22,7 @@ Zalo's official desktop client is built on Electron, which is heavy on resources
 
 - [Discord's Project Phoenix](https://youtu.be/y1PDr15raAA?si=t8ejbOCfQM0mOAsh): a work-in-progress rewrite of the Discord client in Rust, made by Discord themselves.
 - [Zalo for Linux](https://github.com/VN-Linux-Family/zalo-for-linux): a port of the Mac Zalo client to Linux. It still uses Electron.
+- [Dissent](https://github.com/diamondburned/dissent/): A third-party Discord client built with GTK4 and LibAdwaita/
 
 ## Acknowledgements
 
@@ -53,8 +54,50 @@ Early development. Working today:
   saved with the cache
 - Attachment downloads for videos, voice messages and files to `~/Downloads`
 - Loading / empty / failure states, incremental row reuse, sending text messages
+- Clipboard images: focus the composer and press `Ctrl+V` to attach an image
+  copied in any app (Firefox, Chromium, GNOME Screenshot, an image editor…);
+  plain text `Ctrl+V` keeps working when the clipboard has no image. Pending
+  images show a thumbnail strip above the composer and upload from memory
+  with the same pipeline as picked files
+- A native GNOME/libadwaita interface: adaptive `AdwNavigationSplitView`
+  layout (sidebar collapses on narrow windows), `AdwHeaderBar`, `AdwAvatar`,
+  `AdwToastOverlay` notifications, `AdwStatusPage` empty/error states, and
+  About / Preferences / Keyboard Shortcuts dialogs
+- GNOME desktop integration: application ID `io.github.zalogtk`, desktop entry,
+  AppStream metainfo and icons (see `data/`)
+- Keyboard shortcuts: `Ctrl+F` search conversations, `Ctrl+V` paste image or
+  text, `Ctrl+W` close window, `Ctrl+,` preferences, `Ctrl+?` shortcuts,
+  `Ctrl+Q` quit
 
 See [docs/FEATURES.md](docs/FEATURES.md) for details and current limitations.
+
+## Building and installing
+
+Requires Rust (stable) and the GTK4 / libadwaita development packages
+(`libgtk-4-dev`, `libadwaita-1-dev`, plus `libsqlite3-dev` and a Secret
+Service daemon for session storage).
+
+```sh
+cargo build --release
+```
+
+Install system-wide (or adjust the paths for a per-user install under
+`~/.local`):
+
+```sh
+install -Dm755 target/release/zalogtk /usr/bin/zalogtk
+install -Dm644 data/io.github.zalogtk.desktop /usr/share/applications/io.github.zalogtk.desktop
+install -Dm644 data/io.github.zalogtk.metainfo.xml /usr/share/metainfo/io.github.zalogtk.metainfo.xml
+install -Dm644 data/icons/io.github.zalogtk.svg /usr/share/icons/hicolor/scalable/apps/io.github.zalogtk.svg
+install -Dm644 data/icons/io.github.zalogtk-symbolic.svg /usr/share/icons/hicolor/symbolic/apps/io.github.zalogtk-symbolic.svg
+```
+
+For a per-user install, replace `/usr/bin` with `~/.local/bin`,
+`/usr/share/applications` with `~/.local/share/applications`,
+`/usr/share/metainfo` with `~/.local/share/metainfo` and
+`/usr/share/icons/hicolor` with `~/.local/share/icons/hicolor`, then run
+`update-desktop-database ~/.local/share/applications` and
+`gtk4-update-icon-cache ~/.local/share/icons/hicolor` (if available).
 
 ## License
 

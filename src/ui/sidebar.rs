@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use gtk4::prelude::*;
-use gtk4::{Align, Box, Label, ListBox, ListBoxRow, Orientation, Picture};
+use gtk4::{Align, Box, Label, ListBox, ListBoxRow, Orientation};
+use libadwaita as adw;
 use zca_rust::ThreadType;
 
 use crate::model::Thread;
@@ -180,81 +181,21 @@ fn name_of(
 /// Build one sidebar row widget for a conversation.
 pub fn conv_row(conv: &Conversation) -> ListBoxRow {
     let root = conv_row_content(conv);
-    let row = ListBoxRow::builder().child(&root).activatable(true).build();
-    row.add_css_class("sidebar-row");
-    row
-}
-
-/// Generate initials from a name for avatar fallback
-/// Takes first alphabetic character from each of the first 2 words
-fn initials(name: &str) -> String {
-    name.split_whitespace()
-        .filter(|w| !w.is_empty())
-        .take(2)
-        .map(|w| w.chars().find(|c| c.is_ascii_alphabetic()).unwrap_or('?'))
-        .collect::<String>()
-        .to_uppercase()
-}
-
-/// Get avatar color based on name hash (consistent per contact)
-fn avatar_color_hash(name: &str) -> String {
-    let mut hash: u32 = 5381;
-    for byte in name.bytes() {
-        hash = hash.wrapping_mul(33).wrapping_add(byte as u32);
-    }
-    // Use Adwaita color palette - 10 colors
-    let colors = [
-        "#3584e4", // blue
-        "#48b999", // green
-        "#e9573f", // red
-        "#f5913e", // orange
-        "#888888", // gray
-        "#3584e4", // blue (repeats)
-        "#9b59b6", // purple
-        "#1abc9c", // teal
-        "#f1c40f", // yellow
-        "#e74c3c", // red
-    ];
-    colors[(hash % colors.len() as u32) as usize].to_string()
+    ListBoxRow::builder().child(&root).activatable(true).build()
 }
 
 /// The content widget of a conversation row (also swapped into an existing row
-/// when only the preview changes).
-fn conv_row_content(conv: &Conversation) -> Box {
-    // Avatar
-    let avatar = Picture::new();
-    avatar.set_size_request(AVATAR_SIZE, AVATAR_SIZE);
-    avatar.add_css_class("avatar");
+/// when only the preview changes). The avatar is a native AdwAvatar showing
+/// the contact's initials; selected/hover states come from the ListBox's
+/// `navigation-sidebar` class.
+pub fn conv_row_content(conv: &Conversation) -> Box {
+    let avatar = adw::Avatar::new(AVATAR_SIZE, Some(&conv.name), true);
+    avatar.set_valign(Align::Center);
 
-    // Use initials as fallback avatar
-    let initials_label = Label::new(Some(&initials(&conv.name)));
-    initials_label.add_css_class("avatar-initials");
-    initials_label.set_halign(Align::Center);
-    initials_label.set_valign(Align::Center);
-
-    // Create a container for the avatar with fallback
-    let avatar_container = gtk4::Box::new(Orientation::Horizontal, 0);
-    avatar_container.set_size_request(AVATAR_SIZE, AVATAR_SIZE);
-    avatar_container.add_css_class("avatar-container");
-
-    // Set avatar background color based on name
-    let color = avatar_color_hash(&conv.name);
-    avatar_container.set_property("avatar-color", color);
-
-    avatar_container.append(&avatar);
-    // Overlay initials if no avatar
-    // For now, we'll just use the initials label directly
-    let avatar_box = gtk4::Box::new(Orientation::Horizontal, 0);
-    avatar_box.set_size_request(AVATAR_SIZE, AVATAR_SIZE);
-    avatar_box.add_css_class("avatar-box");
-    avatar_box.append(&initials_label);
-
-    // Name and preview
     let name = Label::new(Some(&conv.name));
     name.set_halign(Align::Start);
     name.set_hexpand(true);
     name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    name.add_css_class("name");
     name.add_css_class("heading");
 
     let time_text = if conv.last_ts > 0 {
@@ -264,61 +205,40 @@ fn conv_row_content(conv: &Conversation) -> Box {
     };
     let time = Label::new(Some(&time_text));
     time.set_halign(Align::End);
-    time.add_css_class("timestamp");
+    time.add_css_class("caption");
     time.add_css_class("dim-label");
 
-    // Header: name + (time or unread badge)
+    // Header: name + (unread badge or timestamp)
     let head = Box::new(Orientation::Horizontal, 6);
     head.set_hexpand(true);
     head.append(&name);
-
-    // Unread badge or time
-    let meta_box = Box::new(Orientation::Horizontal, 0);
     if conv.unread > 0 {
         let pill = Label::new(Some(&conv.unread.to_string()));
         pill.set_valign(Align::Center);
         pill.add_css_class("unread-pill");
-        meta_box.append(&pill);
+        pill.add_css_class("caption");
+        head.append(&pill);
     } else if !time_text.is_empty() {
-        meta_box.append(&time);
+        head.append(&time);
     }
-    head.append(&meta_box);
 
-    // Preview
-    let mut has_preview = false;
-    let preview_box = if !conv.preview.is_empty() {
-        has_preview = true;
+    // Preview line
+    let content = Box::new(Orientation::Vertical, 2);
+    content.set_hexpand(true);
+    content.append(&head);
+    if !conv.preview.is_empty() {
         let preview = Label::new(Some(&conv.preview));
         preview.set_halign(Align::Start);
         preview.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        preview.add_css_class("preview");
-        preview.add_css_class("dim-label");
         preview.set_xalign(0.0);
-        let preview_container = Box::new(Orientation::Horizontal, 0);
-        preview_container.append(&preview);
-        Some(preview_container)
-    } else {
-        None
-    };
-
-    // Main content box
-    let content = Box::new(Orientation::Vertical, 2);
-    content.append(&head);
-    if let Some(pb) = preview_box {
-        content.append(&pb);
+        preview.add_css_class("caption");
+        preview.add_css_class("dim-label");
+        content.append(&preview);
     }
-    content.set_hexpand(true);
-    content.set_halign(Align::Start);
 
-    // Root container: avatar + content
-    let root = Box::new(Orientation::Horizontal, 8);
-    root.set_margin_top(6);
-    root.set_margin_bottom(6);
-    root.set_margin_start(8);
-    root.set_margin_end(8);
-    root.append(&avatar_box);
+    let root = Box::new(Orientation::Horizontal, 12);
+    root.append(&avatar);
     root.append(&content);
-
     root
 }
 
@@ -444,27 +364,5 @@ mod tests {
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         // Only Alice should match
         assert_eq!(ids, vec!["u1"]);
-    }
-
-    #[test]
-    fn initials_generation() {
-        // Takes first alphabetic character from each of first 2 words
-        assert_eq!(initials("Alice"), "A");
-        assert_eq!(initials("Alice Smith"), "AS");
-        assert_eq!(initials("Bob Charlie"), "BC");
-        assert_eq!(initials("Charlie Bob"), "CB");
-        // "123" has no alphabetic chars, so we get '?' for first word, 'T' for second
-        assert_eq!(initials("123 Test"), "?T");
-        assert_eq!(initials(""), "");
-    }
-
-    #[test]
-    fn avatar_color_consistency() {
-        let color1 = avatar_color_hash("Alice");
-        let color2 = avatar_color_hash("Alice");
-        assert_eq!(color1, color2);
-        // Different names should usually get different colors
-        let color3 = avatar_color_hash("Bob");
-        // Not guaranteed but likely different
     }
 }

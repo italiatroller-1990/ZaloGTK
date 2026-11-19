@@ -1,372 +1,140 @@
-/* ZaloGTK - Modern GNOME-inspired styling */
+/* ZaloGTK stylesheet.
+ *
+ * GTK4 / libadwaita only: this file carries colors, borders, padding, margins
+ * and fonts. Sizing (width, height, min/max), ellipsization, text alignment
+ * and adaptive behavior are NOT CSS in GTK4 — they are set in code through
+ * widget size requests, Pango properties, halign/valign and AdwBreakpoint.
+ * Web-style constructs (@media, transitions, object-fit, sibling selectors)
+ * are not supported by the GTK CSS parser and are deliberately absent.
+ */
+
+@define-color zalogtk_border mix(@window_bg_color, @window_fg_color, 0.15);
+@define-color zalogtk_dim_fg mix(@window_bg_color, @window_fg_color, 0.55);
+@define-color zalogtk_hover mix(@window_bg_color, @window_fg_color, 0.06);
+@define-color zalogtk_bubble mix(@window_bg_color, @window_fg_color, 0.07);
 
 /* ===================================================================
-   Global & Base Styles
+   Conversation list (ListBox with the libadwaita navigation-sidebar class
+   provides the selected / hover states; we only add row padding).
    =================================================================== */
 
-/* Ensure we respect system colors */
-@define-color window_bg mix(@window_bg_color, @theme_bg_color, 0.8);
-@define-color window_fg @theme_fg_color;
-@define-color accent_bg @accent_bg_color;
-@define-color accent_fg @accent_fg_color;
-@define-color border_color mix(@window_bg_color, @theme_fg_color, 0.2);
-@define-color dim_fg mix(@window_bg_color, @theme_fg_color, 0.5);
-
-/* ===================================================================
-   Main Window
-   =================================================================== */
-
-window {
-    background-color: @window_bg;
-}
-
-/* ===================================================================
-   Sidebar
-   =================================================================== */
-
-.navigation-sidebar {
-    background-color: @window_bg;
-    border-right: 1px solid @border_color;
-}
-
-.sidebar-row {
-    padding: 8px 12px;
+listbox.navigation-sidebar row {
+    padding: 6px 8px;
     border-radius: 8px;
-    margin: 2px 4px;
-    transition: background-color 150ms ease-out;
-}
-
-.sidebar-row:checked,
-.sidebar-row:selected {
-    background-color: @accent_bg;
-    color: @accent_fg;
-}
-
-.sidebar-row:hover {
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.06);
 }
 
 /* ===================================================================
-   Conversation List Items
-   =================================================================== */
-
-.sidebar-row box {
-    spacing: 6px;
-}
-
-.sidebar-row .avatar {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    object-fit: cover;
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.1);
-}
-
-.sidebar-row .name {
-    font-weight: 500;
-    font-size: 14px;
-    ellipsize: end;
-}
-
-.sidebar-row .preview {
-    font-size: 13px;
-    color: @dim_fg;
-    ellipsize: end;
-}
-
-.sidebar-row .timestamp {
-    font-size: 11px;
-    color: @dim_fg;
-}
-
-.sidebar-row .unread-pill {
-    min-width: 18px;
-    height: 18px;
-    padding: 0 6px;
-    border-radius: 9px;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-/* ===================================================================
-   Message Bubbles
+   Message bubbles
    =================================================================== */
 
 .bubble {
     padding: 8px 12px;
     border-radius: 16px;
-    max-width: 70%;
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.08);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    background-color: @zalogtk_bubble;
+    color: @window_fg_color;
 }
 
 .bubble.own {
-    background-color: @accent_bg;
-    color: @accent_fg;
-}
-
-/* Ensure links in messages are visible */
-.bubble a {
-    color: inherit;
-}
-
-.bubble.own a {
-    color: @accent_fg;
-}
-
-/* Consecutive messages from same sender - reduce vertical spacing */
-.bubble + .bubble {
-    margin-top: 2px;
-}
-
-/* ===================================================================
-   Message Meta (sender, timestamp, receipts)
-   =================================================================== */
-
-.caption {
-    font-size: 11px;
-    color: @dim_fg;
-    margin-bottom: 2px;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
 }
 
 .bubble.own .caption {
-    color: mix(@accent_bg_color, @accent_fg_color, 0.7);
+    color: mix(@accent_bg_color, @accent_fg_color, 0.35);
+}
+
+/* Rounded corners and a subtle border for message images; the widget's
+   overflow is set to hidden in code so the picture is clipped to the
+   radius. Width/height come from an explicit size request in code. */
+.image-frame {
+    border-radius: 12px;
+    border: 1px solid @zalogtk_border;
 }
 
 /* ===================================================================
-   Reaction Indicators
+   Message meta, reactions
    =================================================================== */
+
+.caption {
+    color: @zalogtk_dim_fg;
+}
 
 .reaction-pill {
     padding: 2px 8px;
-    border-radius: 12px;
-    font-size: 12px;
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.12);
-    margin-top: 4px;
+    border-radius: 999px;
+    background-color: mix(@window_bg_color, @window_fg_color, 0.12);
 }
 
 .bubble.own .reaction-pill {
-    background-color: mix(@accent_bg_color, @accent_fg_color, 0.2);
-    color: @accent_fg;
-}
-
-.reaction-btn {
-    font-size: 18px;
-    padding: 2px 8px;
-    border-radius: 8px;
-    min-width: 32px;
-    min-height: 32px;
-}
-
-.reaction-btn:hover {
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.12);
-}
-
-.reaction-btn:active {
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.18);
+    background-color: mix(@accent_bg_color, @accent_fg_color, 0.25);
+    color: @accent_fg_color;
 }
 
 /* ===================================================================
-   Reply Banner
+   Attachment cards (files, videos, voice messages)
+   =================================================================== */
+
+.attachment-card {
+    background-color: @card_bg_color;
+    border: 1px solid @zalogtk_border;
+    border-radius: 12px;
+    padding: 8px 12px;
+}
+
+.bubble.own .attachment-card {
+    background-color: mix(@accent_bg_color, @accent_fg_color, 0.12);
+    border-color: mix(@accent_bg_color, @accent_fg_color, 0.4);
+}
+
+/* ===================================================================
+   Reply banner above the composer
    =================================================================== */
 
 .reply-banner {
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.06);
-    border-left: 3px solid @accent_bg;
+    background-color: @card_bg_color;
+    border-left: 3px solid @accent_bg_color;
     border-radius: 6px;
     padding: 6px 12px;
 }
 
-.reply-label {
-    font-size: 13px;
-    color: @window_fg;
-}
-
 /* ===================================================================
-   Composer
+   Composer bottom bar
    =================================================================== */
 
-.composer {
-    background-color: @window_bg;
-    border-top: 1px solid @border_color;
+.composer-bar {
+    background-color: @window_bg_color;
+    border-top: 1px solid @zalogtk_border;
     padding: 8px 12px;
-}
-
-.composer entry {
-    background-color: mix(@window_bg_color, @theme_bg_color, 0.5);
-    border: 1px solid @border_color;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 14px;
-    min-height: 40px;
-}
-
-.composer entry:focus {
-    border-color: @accent_bg;
-    box-shadow: 0 0 0 2px alpha(@accent_bg, 0.2);
-}
-
-.composer button {
-    border-radius: 8px;
-    padding: 8px 16px;
-    margin-left: 8px;
-    min-width: 80px;
 }
 
 /* ===================================================================
-   Unread Badges
+   Pending attachments (clipboard images) above the composer
+   =================================================================== */
+
+.pending-thumb {
+    border-radius: 8px;
+    background-color: @card_bg_color;
+}
+
+.pending-remove {
+    border-radius: 999px;
+    padding: 2px;
+    background-color: alpha(@window_bg_color, 0.85);
+}
+
+.pending-failed {
+    border: 1px solid @destructive_bg_color;
+    border-radius: 8px;
+}
+
+/* ===================================================================
+   Unread badge
    =================================================================== */
 
 .unread-pill {
-    padding: 1px 8px;
-    border-radius: 10px;
-    background-color: @accent_bg;
-    color: @accent_fg;
-    font-size: 11px;
-    font-weight: 600;
-}
-
-/* ===================================================================
-   Chat Status Widget
-   =================================================================== */
-
-.chat-status {
-    padding: 24px;
-    text-align: center;
-    color: @dim_fg;
-}
-
-.chat-status spinner {
-    margin-bottom: 12px;
-}
-
-.chat-status label {
-    font-size: 14px;
-}
-
-.chat-status .retry {
-    margin-top: 12px;
-    padding: 8px 24px;
-}
-
-/* ===================================================================
-   Header Bar
-   =================================================================== */
-
-.header {
-    background-color: @window_bg;
-    border-bottom: 1px solid @border_color;
-    padding: 8px 12px;
-}
-
-.header label {
-    font-size: 18px;
-    font-weight: 500;
-}
-
-/* ===================================================================
-   Search
-   =================================================================== */
-
-searchentry {
-    background-color: mix(@window_bg_color, @theme_bg_color, 0.5);
-    border: 1px solid @border_color;
-    border-radius: 8px;
-    padding: 4px 8px;
-    font-size: 14px;
-}
-
-searchentry:focus {
-    border-color: @accent_bg;
-}
-
-/* ===================================================================
-   Paned Separator
-   =================================================================== */
-
-paned separator {
-    background-color: @border_color;
-    width: 1px;
-}
-
-/* ===================================================================
-   General Improvements
-   =================================================================== */
-
-/* Remove default padding from boxes */
-box {
-    /* Default spacing is fine, but ensure consistent margins */
-}
-
-/* Scrollbars */
-scrolledwindow {
-    border: none;
-    background-color: transparent;
-}
-
-/* Labels */
-label.dim-label {
-    color: @dim_fg;
-}
-
-label.heading {
-    font-weight: 500;
-}
-
-/* Buttons */
-button.flat {
-    background-color: transparent;
-    border: none;
-    padding: 2px 6px;
-    min-width: 0;
-    min-height: 0;
-}
-
-button.flat:hover {
-    background-color: mix(@window_bg_color, @theme_fg_color, 0.1);
-}
-
-button.suggested-action {
-    background-color: @accent_bg;
-    color: @accent_fg;
-    border: none;
-    border-radius: 6px;
-}
-
-button.suggested-action:hover {
-    background-color: mix(@accent_bg_color, @accent_fg_color, 0.1);
-}
-
-/* ===================================================================
-   Responsive Design for Narrow Windows
-   =================================================================== */
-
-@media (max-width: 600px) {
-    .bubble {
-        max-width: 85%;
-    }
-    
-    .composer {
-        padding: 4px 8px;
-    }
-    
-    .composer entry {
-        font-size: 13px;
-        padding: 6px 10px;
-    }
-}
-
-/* ===================================================================
-   Dark Mode Tweaks
-   =================================================================== */
-
-@media (prefers-color-scheme: dark) {
-    /* Already handled by GTK theme, but we can adjust if needed */
-    .bubble {
-        background-color: mix(@window_bg_color, @theme_fg_color, 0.12);
-    }
-    
-    .bubble.own {
-        background-color: @accent_bg;
-    }
+    padding: 1px 7px;
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    font-weight: 700;
 }

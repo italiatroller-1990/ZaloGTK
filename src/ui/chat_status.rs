@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use gtk4::prelude::*;
 use gtk4::{Align, Box, Button, Label, Orientation, Stack};
+use libadwaita as adw;
 
 use crate::history::ReqKind;
 use crate::model::Thread;
@@ -131,67 +132,51 @@ pub struct TypeState {
     pub max_failures: u32,
 }
 
-/// GTK widget that renders the chat status and handles the retry action.
+/// GTK widget that renders the chat status and handles the retry action:
+/// a centered spinner while syncing, an AdwStatusPage for the empty and
+/// error states (with a Retry button on errors).
 pub struct ChatStatusWidget {
     pub stack: Stack,
-    label: Label,
-    retry: Button,
-    loading: Box,
     spinner: gtk4::Spinner,
     loading_label: Label,
-    no_messages: Box,
-    error: Box,
+    status_page: adw::StatusPage,
+    retry: Button,
 }
 
 impl ChatStatusWidget {
     pub fn new() -> Self {
-        let label = Label::new(None);
-        label.set_halign(Align::Start);
-        label.add_css_class("dim-label");
-        label.set_margin_start(12);
-        label.set_margin_bottom(8);
-
-        let retry = Button::with_label("Retry");
-        retry.add_css_class("suggested-action");
-        retry.set_margin_start(12);
-        retry.set_margin_bottom(8);
-        retry.set_visible(false);
-
-        let error_box = Box::new(Orientation::Horizontal, 8);
-        error_box.set_margin_start(12);
-        error_box.set_margin_bottom(8);
-        error_box.append(&label);
-        error_box.append(&retry);
+        let spinner = gtk4::Spinner::new();
+        spinner.set_size_request(32, 32);
+        let loading_label = Label::new(Some("Syncing messages…"));
+        loading_label.add_css_class("dim-label");
 
         let loading = Box::new(Orientation::Vertical, 12);
         loading.set_valign(Align::Center);
         loading.set_halign(Align::Center);
-        let spinner = gtk4::Spinner::new();
-        spinner.set_size_request(48, 48);
-        let loading_label = Label::new(Some("Syncing messages…"));
+        loading.set_vexpand(true);
+        loading.set_hexpand(true);
         loading.append(&spinner);
         loading.append(&loading_label);
 
-        let no_messages = Box::new(Orientation::Vertical, 8);
-        no_messages.set_valign(Align::Center);
-        no_messages.set_halign(Align::Center);
-        no_messages.append(&Label::new(Some("No messages yet")));
+        let retry = Button::with_label("Retry");
+        retry.add_css_class("suggested-action");
+        retry.set_halign(Align::Center);
+        retry.set_visible(false);
+
+        let status_page = adw::StatusPage::new();
+        status_page.set_child(Some(&retry));
 
         let stack = Stack::new();
         stack.set_vexpand(true);
         stack.add_named(&loading, Some("loading"));
-        stack.add_named(&no_messages, Some("no_messages"));
-        stack.add_named(&error_box, Some("error"));
+        stack.add_named(&status_page, Some("page"));
 
         Self {
             stack,
-            label,
-            retry,
-            loading,
             spinner,
             loading_label,
-            no_messages,
-            error: error_box,
+            status_page,
+            retry,
         }
     }
 
@@ -209,41 +194,40 @@ impl ChatStatusWidget {
     /// Update the visible state. Does not flash between loading and empty;
     /// the stack switches atomically.
     pub fn set_status(&self, status: ChatStatus) {
-        let name = match status {
+        match status {
             ChatStatus::LoadingCache
             | ChatStatus::SyncingInitial
             | ChatStatus::SyncingOlder
-            | ChatStatus::WaitingForRealtime => "loading",
-            ChatStatus::NoMessages => "no_messages",
-            ChatStatus::HistoryFailed { .. } => "error",
-        };
-        self.stack.set_visible_child_name(name);
-
-        if let ChatStatus::HistoryFailed { is_initial } = status {
-            self.label.set_text(if is_initial {
-                "Failed to load history. Tap Retry to try again."
-            } else {
-                "Failed to load older messages. Tap Retry to try again."
-            });
-            self.retry.set_visible(true);
-        } else {
-            self.retry.set_visible(false);
-        }
-
-        // Update the loading label to match the specific status.
-        if matches!(
-            status,
-            ChatStatus::LoadingCache
-                | ChatStatus::SyncingInitial
-                | ChatStatus::SyncingOlder
-                | ChatStatus::WaitingForRealtime
-        ) {
-            if matches!(status, ChatStatus::WaitingForRealtime) {
-                self.spinner.stop();
-            } else {
-                self.spinner.start();
+            | ChatStatus::WaitingForRealtime => {
+                self.stack.set_visible_child_name("loading");
+                if matches!(status, ChatStatus::WaitingForRealtime) {
+                    self.spinner.stop();
+                } else {
+                    self.spinner.start();
+                }
+                self.loading_label.set_text(status.text());
             }
-            self.loading_label.set_text(status.text());
+            ChatStatus::NoMessages => {
+                self.stack.set_visible_child_name("page");
+                self.status_page.set_icon_name(Some("mail-unread-symbolic"));
+                self.status_page.set_title("No messages yet");
+                self.status_page
+                    .set_description(Some("Messages you receive will appear here"));
+                self.retry.set_visible(false);
+            }
+            ChatStatus::HistoryFailed { is_initial } => {
+                self.stack.set_visible_child_name("page");
+                self.status_page
+                    .set_icon_name(Some("dialog-error-symbolic"));
+                self.status_page.set_title(if is_initial {
+                    "Failed to load history"
+                } else {
+                    "Failed to load older messages"
+                });
+                self.status_page
+                    .set_description(Some("Check your connection, then try again."));
+                self.retry.set_visible(true);
+            }
         }
     }
 }

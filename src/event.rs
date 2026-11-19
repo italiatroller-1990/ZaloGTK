@@ -162,4 +162,32 @@ pub enum UiEvent {
         msg_id: String,
         reason: String,
     },
+
+    // Clipboard image attachments
+    /// An image was read off the system clipboard (Ctrl+V in the composer).
+    /// `bytes` are the raw image bytes; the UI decodes the preview texture.
+    ClipboardImage {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    /// A pending attachment upload succeeded; remove it from the composer.
+    AttachmentSent {
+        id: u64,
+        file_name: String,
+    },
+    /// A pending attachment upload failed; the item stays pending.
+    AttachmentSendFailed {
+        id: u64,
+        reason: String,
+    },
+    /// The user removed a pending attachment from the composer strip.
+    RemovePending {
+        id: u64,
+    },
+    /// The user clicked a failed image in a message row to retry the download.
+    RetryImage {
+        msg_id: String,
+        url: String,
+    },
 }

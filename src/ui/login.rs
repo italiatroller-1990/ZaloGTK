@@ -1,10 +1,13 @@
-//! The QR login window.
+//! The QR login window: an AdwApplicationWindow with a header bar, the QR
+//! code in a card and status/error lines.
 
 use gtk4::prelude::*;
-use gtk4::{glib, Align, ApplicationWindow, Label, Orientation, Picture, Window};
+use gtk4::{glib, Align, Box, Label, Orientation, Picture};
+use libadwaita as adw;
+use libadwaita::prelude::*;
 
 pub struct LoginUi {
-    pub window: Window,
+    pub window: adw::ApplicationWindow,
     qr: Picture,
     status: Label,
     error: Label,
@@ -12,20 +15,39 @@ pub struct LoginUi {
 
 impl LoginUi {
     pub fn new(app: &gtk4::Application) -> Self {
-        let window = ApplicationWindow::builder()
+        let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Log in to ZaloGTK")
             .resizable(false)
-            .default_width(360)
-            .default_height(480)
+            .default_width(380)
+            .default_height(520)
             .build();
+        window.set_icon_name(Some("io.github.zalogtk"));
+
+        let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&adw::WindowTitle::new("Log in to ZaloGTK", "")));
+
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&header);
 
         let qr = Picture::new();
         qr.set_size_request(240, 240);
+        qr.set_content_fit(gtk4::ContentFit::Contain);
+
+        let qr_card = Box::new(Orientation::Vertical, 0);
+        qr_card.add_css_class("card");
+        qr_card.set_halign(Align::Center);
+        qr_card.set_valign(Align::Center);
+        qr_card.set_margin_top(12);
+        qr_card.set_margin_bottom(12);
+        qr_card.set_margin_start(12);
+        qr_card.set_margin_end(12);
+        qr_card.append(&qr);
 
         let status = Label::new(Some("Loading QR code…"));
         status.set_wrap(true);
         status.set_halign(Align::Center);
+        status.add_css_class("dim-label");
 
         let error = Label::new(None);
         error.set_wrap(true);
@@ -33,22 +55,29 @@ impl LoginUi {
         error.add_css_class("error");
         error.set_visible(false);
 
-        let root = gtk4::Box::new(Orientation::Vertical, 12);
+        let title = Label::new(Some("Scan with the Zalo app on your phone"));
+        title.add_css_class("heading");
+        title.set_halign(Align::Center);
+        title.set_wrap(true);
+
+        let root = Box::new(Orientation::Vertical, 12);
         root.set_margin_top(24);
         root.set_margin_bottom(24);
         root.set_margin_start(24);
         root.set_margin_end(24);
         root.set_valign(Align::Center);
         root.set_halign(Align::Center);
-        root.append(&title_label());
-        root.append(&qr);
+        root.set_vexpand(true);
+        root.append(&title);
+        root.append(&qr_card);
         root.append(&status);
         root.append(&error);
-        window.set_child(Some(&root));
+        view.set_content(Some(&root));
 
+        window.set_content(Some(&view));
         window.present();
         Self {
-            window: window.into(),
+            window,
             qr,
             status,
             error,
@@ -71,10 +100,4 @@ impl LoginUi {
         self.error.set_text(&text);
         self.error.set_visible(true);
     }
-}
-
-fn title_label() -> Label {
-    let label = Label::new(Some("Log in to ZaloGTK"));
-    label.add_css_class("title-1");
-    label
 }

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.zalogtk</id>
+  <name>ZaloGTK</name>
+  <summary>Unofficial native GTK4/libadwaita client for Zalo</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <description>
+    <p>
+      ZaloGTK is a lightweight, unofficial, native Linux client for Zalo,
+      written in Rust on GTK4 and libadwaita. It logs in with a QR code, keeps
+      the session in the OS keyring, syncs conversations and messages in real
+      time, caches history in a local SQLite database and supports text
+      messages, reactions, replies, stickers, file attachments and pasting
+      images straight from the clipboard.
+    </p>
+    <p>
+      ZaloGTK is not affiliated with Zalo or VNG. Using unofficial clients
+      may get your account locked or banned.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.zalogtk.desktop</launchable>
+  <provides>
+    <binary>zalogtk</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <url type="homepage">https://github.com/italiatroller/ZaloGTK</url>
+  <url type="bugtracker">https://github.com/italiatroller/ZaloGTK/issues</url>
+  <releases>
+    <release version="0.1.0" date="2026-11-19"/>
+  </releases>
+</component>

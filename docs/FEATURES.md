@@ -122,6 +122,60 @@ Implementation details and the current feature/limitation list. The
 - **Cloud của tôi (My Cloud)**: A dedicated personal chat for notes and cross-device file storage permanently pinned at the top of the conversation list.
 - **Image Lightbox**: Clicking any photo in a conversation opens a focused viewer window with full zoom and inspection.
 
+### GNOME / libadwaita interface
+
+- `AdwApplication` (`io.github.zalogtk`) with `AdwApplicationWindow`,
+  `AdwHeaderBar` and `AdwToolbarView` on both the login and the main window.
+- Adaptive layout: an `AdwNavigationSplitView` holds the conversation sidebar
+  and the chat; an `AdwBreakpoint` (`max-width: 720px`) collapses the sidebar
+  on narrow windows, with a back button to return to the list. No web-style
+  media queries — adaptation is native.
+- `AdwAvatar` for contacts/groups, `AdwWindowTitle` in the chat header,
+  `AdwToastOverlay` for notices and errors, `AdwStatusPage` for the empty
+  conversation state, `AdwClamp` keeps the message column readable on wide
+  monitors.
+- About (`AdwAboutDialog`), Preferences (`AdwPreferencesDialog`: light/dark
+  override via `AdwStyleManager`, cache/attachment locations) and Keyboard
+  Shortcuts (`AdwShortcutsDialog`) dialogs, plus a header-bar menu.
+- The stylesheet (`data/ui.css`, embedded at compile time) uses only
+  GTK4-supported CSS: colors, borders, radii, padding, margins, font weight.
+  Sizing, ellipsization and alignment are set through widget APIs
+  (`set_size_request`, Pango `EllipsizeMode`, `halign`/`valign`,
+  `Overflow::Hidden` for rounded image corners). A unit test parses the
+  stylesheet with a `CssProvider` and fails on any parser warning.
+- Light/dark follow the GNOME setting (`AdwStyleManager`); accent colors come
+  from the `@accent_*` semantic tokens, so the system accent is respected.
+
+### Clipboard image attachments
+
+- `Ctrl+V` in the composer is handled by a global-scope `ShortcutController`.
+  When the clipboard advertises an image mime type (PNG/JPEG/WebP), the image
+  is read asynchronously via `gdk::Clipboard::read_future` in 1 MiB chunks
+  with a 32 MiB cap — the GTK main thread never blocks and no temporary
+  files are written.
+- The raw bytes go to the UI event loop, are decoded once into a
+  `gdk::Texture` for the preview, and are kept in a `PendingList` (max 10
+  items) until sent or removed.
+- Pending images render as a thumbnail strip above the composer: 72×72
+  cover-fit preview, a remove button, a spinner while uploading and a red
+  frame with the error on failure. Failed items stay pending and are retried
+  on the next Send.
+- Sending uploads each pending image from memory via
+  `zca_rust::Upload::bytes` + `client.send_attachment()` — the same pipeline
+  as picked files, honoring the server's share limits.
+- Text compatibility: when the clipboard has no image mime (or the composer
+  is not focused), the shortcut returns `Propagation::Proceed` and the
+  entry's normal text paste runs; binary data never reaches the text entry.
+- Multiple sequential pastes accumulate up to the cap; each can be removed
+  individually before sending.
+
+### Keyboard shortcuts
+
+- `Ctrl+F` — focus the conversation search; `Ctrl+V` — paste text, or attach
+  a clipboard image when the composer is focused; `Enter` — send;
+  `Ctrl+W` — close the window; `Ctrl+,` — preferences; `Ctrl+?` / `F1` —
+  shortcuts window; `Ctrl+Q` — quit.
+
 ## Architecture
 
 - `zca-rs` — Zalo protocol and API integration (login, send, history, listener).
