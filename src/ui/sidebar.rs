@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use gtk4::prelude::*;
-use gtk4::{Align, Box, Label, ListBox, ListBoxRow, Orientation};
+use gtk4::{Align, Box, Label, ListBoxRow, Orientation};
 use libadwaita as adw;
 use zca_rust::ThreadType;
 
@@ -9,18 +9,7 @@ use crate::model::Thread;
 
 /// The complete sidebar state and view logic. Split out of `ui/mod.rs` so it can
 /// be unit-tested without a GTK display.
-pub struct Sidebar {
-    /// Conversations with messages, newest first. Also covers threads whose
-    /// cached messages are not yet restored (preview empty).
-    pub convs: Vec<Conversation>,
-    /// Friend uids/contacts without any thread — always present so they can
-    /// be selected and messaged (selection never mutates this list).
-    pub pending_friends: Vec<String>,
-    /// Group ids/groups without any thread — always present.
-    pub pending_groups: Vec<String>,
-    /// Search filter (lowercased; empty = everything).
-    pub search: String,
-}
+pub struct Sidebar {}
 
 #[derive(Clone, Debug)]
 pub struct Conversation {
@@ -37,15 +26,6 @@ pub struct Conversation {
 const AVATAR_SIZE: i32 = 36;
 
 impl Sidebar {
-    pub fn new() -> Self {
-        Self {
-            convs: Vec::new(),
-            pending_friends: Vec::new(),
-            pending_groups: Vec::new(),
-            search: String::new(),
-        }
-    }
-
     /// Rebuild what to show from `friends`, `groups` and `threads`. Pure
     /// logic — does not touch GTK widgets. Does not mutate `threads`; selection
     /// updates only `self.selected` in `AppState`, never this list.
@@ -140,21 +120,6 @@ impl Sidebar {
         }
 
         convs
-    }
-
-    /// Render the conversation list into `list`, restoring the previously
-    /// selected row. Caller must have disabled programmatic selection
-    /// notifications (see `AppState::suppress_selection`).
-    pub fn render(&self, list: &ListBox, selected: Option<&str>) {
-        ListBox::remove_all(list);
-        for conv in &self.convs {
-            let row = conv_row(conv);
-            row.set_widget_name(&conv.thread_id);
-            list.append(&row);
-            if selected.as_deref() == Some(conv.thread_id.as_str()) {
-                list.select_row(Some(&row));
-            }
-        }
     }
 }
 

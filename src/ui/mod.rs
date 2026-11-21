@@ -2,10 +2,21 @@
 
 pub mod chat_status;
 pub mod clipboard;
+pub mod composer;
 pub mod dialogs;
+pub mod ingest;
 pub mod login;
 pub mod mainwin;
+pub mod media;
+pub mod message_rows;
+pub mod new_chat;
+pub mod pending_ui;
 pub mod sidebar;
+
+/// GTK and GLib allow only one thread to own their default main context.
+/// Tests that exercise widgets or main-context futures serialize on this lock.
+#[cfg(test)]
+pub(crate) static GTK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -14,22 +25,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gtk4::prelude::*;
-use gtk4::{
-    glib, Adjustment, Align, Box, Button, Label, Orientation, Overflow, Picture, ScrolledWindow,
-    Spinner, Stack, Widget,
-};
-use libadwaita as adw;
-use zca_rust::{Client, ReactionIcon, ThreadType, ZaloMessage};
+use gtk4::{glib, Adjustment, Button, Picture, Stack, Widget};
+use zca_rust::{Client, ThreadType, ZaloMessage};
 
 use crate::db::{self, Db, StoredMessage};
 use crate::event::UiEvent;
 use crate::history::{HistoryStore, ReqKind};
-use crate::model::{ReactionEntry, Receipt, Thread};
-use crate::pending::{PendingAttachment, PendingList, PendingState};
+use crate::model::{Receipt, Thread};
+use crate::pending::{self, PendingList, PendingState};
 use crate::tasks;
 use chat_status::ChatStatus;
 use login::LoginUi;
 use mainwin::{DisplayNames, MainUi};
+use media::ImageSlot;
+use message_rows::{message_row, RowCtx, RowDeco, SaveTarget};
+use new_chat::NewChatDialog;
 use sidebar::{conv_row, conv_row_content, Conversation, Sidebar};
 
 /// A scroll position this close to the top of the message list counts as
@@ -40,24 +50,8 @@ const SCROLL_TOP_PX: f64 = 30.0;
 const AUTO_OPEN_PAGES: u32 = 3;
 /// How many cached messages a conversation restores from disk.
 const CACHE_RESTORE_LIMIT: u32 = 200;
-/// The reaction panel, as shown in the picker: (zca-rs `rIcon` code, emoji).
-const REACTION_PANEL: [(&str, &str); 6] = [
-    ("/-heart", "❤️"),
-    ("/-strong", "👍"),
-    (":>", "😆"),
-    (":o", "😮"),
-    (":-((", "😭"),
-    (":-h", "😡"),
-];
 /// How many clipboard images may wait in the composer at once.
 const MAX_PENDING_ATTACHMENTS: usize = 10;
-/// Max width/height of an image shown in a message bubble, in px.
-/// Photo messages render at most 280px wide; the height is proportional to
-/// the texture's aspect ratio, clamped to [120, 360] so GTK allocates the
-/// exact vertical space and rows never overlap or clip.
-const MAX_IMAGE_W: i32 = 280;
-const MIN_IMAGE_H: i32 = 120;
-const MAX_IMAGE_H: i32 = 360;
 
 pub struct AppState {
     app: gtk4::Application,
@@ -65,6 +59,7 @@ pub struct AppState {
     rt: tokio::runtime::Handle,
     login: Option<LoginUi>,
     main: Option<MainUi>,
+    new_chat: Option<NewChatDialog>,
     client: Option<Client>,
     own_uid: String,
     friends: DisplayNames,
@@ -136,6 +131,7 @@ impl AppState {
             rt,
             login: None,
             main: None,
+            new_chat: None,
             client: None,
             own_uid: String::new(),
             friends: HashMap::new(),
@@ -235,6 +231,89 @@ impl AppState {
                     st.groups.extend(groups);
                     st.rebuild_sidebar();
                 }
+                UiEvent::FindUser { phone } => {
+                    if let Some(client) = st.client.clone() {
+                        if let Some(dialog) = &st.new_chat {
+                            dialog.set_status("Looking up user…");
+                            dialog.set_busy(true);
+                        }
+                        let rt = st.rt.clone();
+                        let tx = st.tx.clone();
+                        rt.spawn(tasks::find_user(client, phone, tx));
+                    }
+                }
+                UiEvent::UserFound { user } => {
+                    if let Some(dialog) = &st.new_chat {
+                        dialog.set_busy(false);
+                        dialog.set_lookup_result(user);
+                    }
+                }
+                UiEvent::UserLookupFailed { reason } => {
+                    if let Some(dialog) = &st.new_chat {
+                        dialog.set_busy(false);
+                        dialog.set_status(&format!("User lookup failed: {reason}"));
+                    }
+                }
+                UiEvent::OpenDirect { uid, name } => {
+                    st.open_direct_conversation(&uid, &name);
+                    if let Some(dialog) = &mut st.new_chat {
+                        dialog.dialog().close();
+                    }
+                }
+                UiEvent::SendFriendRequest { uid, message } => {
+                    if let Some(client) = st.client.clone() {
+                        if let Some(dialog) = &st.new_chat {
+                            dialog.set_busy(true);
+                        }
+                        let rt = st.rt.clone();
+                        let tx = st.tx.clone();
+                        rt.spawn(tasks::send_friend_request(client, uid, message, tx));
+                    }
+                }
+                UiEvent::FriendRequestFinished { reason } => {
+                    st.set_status(&reason);
+                    if let Some(dialog) = &st.new_chat {
+                        dialog.set_busy(false);
+                        dialog.set_status(&reason);
+                    }
+                }
+                UiEvent::CreateGroup {
+                    name,
+                    members,
+                    avatar_path,
+                } => {
+                    if let Some(client) = st.client.clone() {
+                        if let Some(dialog) = &st.new_chat {
+                            dialog.set_status("Creating group…");
+                            dialog.set_busy(true);
+                        }
+                        let rt = st.rt.clone();
+                        let tx = st.tx.clone();
+                        rt.spawn(tasks::create_group(client, name, members, avatar_path, tx));
+                    }
+                }
+                UiEvent::GroupCreated {
+                    group_id,
+                    name,
+                    avatar_error,
+                } => {
+                    st.open_group_conversation(&group_id, &name);
+                    if let Some(dialog) = &mut st.new_chat {
+                        dialog.dialog().close();
+                    }
+                    if let Some(error) = avatar_error {
+                        st.set_status(&format!("Group created, but avatar upload failed: {error}"));
+                    } else {
+                        st.set_status(&format!("Created group {name}"));
+                    }
+                }
+                UiEvent::GroupCreationFailed { reason } => {
+                    st.set_status(&format!("Could not create group: {reason}"));
+                    if let Some(dialog) = &st.new_chat {
+                        dialog.set_busy(false);
+                        dialog.set_status(&format!("Could not create group: {reason}"));
+                    }
+                }
                 UiEvent::CacheConversations { convs } => st.apply_cached_conversations(convs),
                 UiEvent::ThreadCacheLoaded {
                     thread_id,
@@ -295,12 +374,6 @@ impl AppState {
                         main.reply_banner.set_visible(true);
                     }
                     st.replying_to = Some(*m);
-                }
-                UiEvent::ClearReplyingTo => {
-                    st.replying_to = None;
-                    if let Some(main) = &st.main {
-                        main.reply_banner.set_visible(false);
-                    }
                 }
                 UiEvent::SendSucceeded { text } => {
                     if let Some(main) = &st.main {
@@ -466,7 +539,7 @@ impl AppState {
                                 slot.spinner.set_visible(false);
                                 slot.pic.set_paintable(Some(&texture));
                                 slot.pic.set_tooltip_text(Some("Open photo"));
-                                fit_image_size(
+                                media::fit_image_size(
                                     &slot.pic,
                                     texture.width(),
                                     texture.height(),
@@ -475,6 +548,11 @@ impl AppState {
                                     slot.max_h,
                                 );
                             }
+                        }
+                        // The row heights changed once the texture arrived:
+                        // make the whole list re-measure and re-allocate rows.
+                        if let Some(main) = st.main.as_ref() {
+                            main.messages.queue_resize();
                         }
                     }
                 }
@@ -495,16 +573,6 @@ impl AppState {
                         }
                     }
                     st.set_status(&format!("Image load failed: {reason}"));
-                }
-                UiEvent::UploadStarted { path, label } => {
-                    st.set_status(&format!("Uploading {label}: {}", path.display()));
-                }
-                UiEvent::UploadDone { path, result } => match result {
-                    Ok(_) => st.set_status(&format!("Uploaded {}", path.display())),
-                    Err(e) => st.set_status(&format!("Upload failed for {}: {e}", path.display())),
-                },
-                UiEvent::StickerSearchFailed { keyword, reason } => {
-                    st.set_status(&format!("Sticker search for '{keyword}' failed: {reason}"));
                 }
                 UiEvent::GroupInfoLoaded {
                     thread_id,
@@ -537,40 +605,30 @@ impl AppState {
                             slot.spinner.set_visible(true);
                             slot.spinner.start();
                             slot.pic.set_tooltip_text(None);
+                            // Back to the placeholder box while reloading, so
+                            // no stale height from a previous attempt lingers.
+                            slot.pic.set_size_request(slot.max_w, slot.min_h.max(96));
+                            slot.pic.queue_resize();
                         }
                     }
                 }
                 UiEvent::ClipboardImage { name, mime, bytes } => {
-                    // Refuse early when Zalo's share limits would reject the size.
-                    if let Some(client) = &st.client {
-                        if let Ok(limits) = client.share_limits() {
-                            if bytes.len() as u64 > limits.max_bytes() {
-                                st.set_status(&format!(
-                                    "The clipboard image is {:.1} MB, over the {} MB limit",
-                                    bytes.len() as f64 / (1024.0 * 1024.0),
-                                    limits.max_size_mb
-                                ));
-                                return;
-                            }
-                        }
-                    }
-                    match st.pending.add(name, mime, bytes) {
-                        Ok(id) => {
-                            // Decode the preview texture once, keep it with the item.
-                            if let Ok(tex) =
-                                gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(
-                                    st.pending
-                                        .get(id)
-                                        .map(|a| a.bytes.clone())
-                                        .unwrap_or_default(),
-                                ))
-                            {
-                                st.pending_textures.insert(id, tex);
-                            }
-                            pending_dirty = true;
-                        }
-                        Err(e) => st.set_status(&e),
-                    }
+                    pending_dirty = pending_ui::add_pending_attachment(
+                        &mut st,
+                        name,
+                        mime,
+                        bytes,
+                        pending::MAX_CLIPBOARD_IMAGE_BYTES,
+                    );
+                }
+                UiEvent::ClipboardFile { name, mime, bytes } => {
+                    pending_dirty = pending_ui::add_pending_attachment(
+                        &mut st,
+                        name,
+                        mime,
+                        bytes,
+                        pending::MAX_PENDING_FILE_BYTES,
+                    );
                 }
                 UiEvent::RemovePending { id } => {
                     st.pending.remove(id);
@@ -592,7 +650,7 @@ impl AppState {
             }
         }
         if pending_dirty {
-            Self::render_pending(me);
+            pending_ui::render_pending(me);
         }
     }
 
@@ -601,6 +659,57 @@ impl AppState {
         let ui = LoginUi::new(&self.app);
         ui.set_status(status);
         self.login = Some(ui);
+    }
+
+    /// Open the New Chat / New Group dialog.
+    pub fn open_new_chat_dialog(&mut self) {
+        let Some(window) = self.main.as_ref().map(|main| main.window.clone()) else {
+            return;
+        };
+        self.new_chat = Some(NewChatDialog::new(&window, &self.friends, self.tx.clone()));
+    }
+
+    fn open_direct_conversation(&mut self, uid: &str, name: &str) {
+        self.friends.insert(uid.to_string(), name.to_string());
+        self.threads
+            .entry(uid.to_string())
+            .or_insert_with(|| Thread::new(ThreadType::User));
+        self.persist_empty_conversation(uid, ThreadType::User);
+        self.rebuild_sidebar();
+        self.select_thread(uid);
+    }
+
+    fn open_group_conversation(&mut self, group_id: &str, name: &str) {
+        self.groups.insert(group_id.to_string(), name.to_string());
+        self.threads
+            .entry(group_id.to_string())
+            .or_insert_with(|| Thread::new(ThreadType::Group));
+        self.persist_empty_conversation(group_id, ThreadType::Group);
+        self.rebuild_sidebar();
+        self.select_thread(group_id);
+    }
+
+    fn persist_empty_conversation(&self, thread_id: &str, thread_type: ThreadType) {
+        if let Some(db) = &self.db {
+            let db = db.clone();
+            let thread_id = thread_id.to_string();
+            let thread_type = db::thread_type_code(thread_type);
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                if let Err(error) = db
+                    .upsert_conversation(
+                        &thread_id,
+                        thread_type,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .await
+                {
+                    let _ = tx.unbounded_send(UiEvent::Notice {
+                        text: format!("Cache write failed: {error}"),
+                    });
+                }
+            });
+        }
     }
 
     /// Stop the background listener and its reconnect loop (app shutdown).
@@ -1333,7 +1442,6 @@ impl AppState {
             thread_id: &selected,
             thread_type: ttype,
             client: client.clone(),
-            image_client: self.image_client.clone(),
             rt: self.rt.clone(),
             tx: self.tx.clone(),
         };
@@ -1361,7 +1469,7 @@ impl AppState {
                     slot.spinner.set_visible(false);
                     slot.pic.set_paintable(Some(texture));
                     slot.pic.set_tooltip_text(Some("Open photo"));
-                    fit_image_size(
+                    media::fit_image_size(
                         &slot.pic,
                         texture.width(),
                         texture.height(),
@@ -1488,249 +1596,6 @@ impl AppState {
             }
         }
     }
-
-    // ================= composer =================
-
-    /// Send the text in the composer and any pending (clipboard) attachments
-    /// to the selected conversation.
-    pub fn send_current(me: &Rc<RefCell<Self>>) {
-        let payload = {
-            let mut s = me.borrow_mut();
-            let Some(main) = &s.main else { return };
-            let Some(selected) = s.selected.clone() else {
-                return;
-            };
-            let Some(t) = s.threads.get(&selected) else {
-                return;
-            };
-            let text = main.entry.text().to_string();
-            let entry = main.entry.clone();
-            let reply_banner = main.reply_banner.clone();
-            let client = s.client.clone();
-            let own_uid = s.own_uid.clone();
-            let tx = s.tx.clone();
-            let rt = s.rt.clone();
-            let ttype = t.thread_type;
-            let reply_to = s.replying_to.take();
-            if reply_to.is_some() {
-                reply_banner.set_visible(false);
-            }
-            // Snapshot the pending attachments and mark them uploading, so a
-            // double Enter cannot start the same upload twice.
-            let pending: Vec<(u64, String, Vec<u8>)> = s
-                .pending
-                .unsent_ids()
-                .into_iter()
-                .filter_map(|id| {
-                    let (name, bytes) = {
-                        let att = s.pending.get(id)?;
-                        (att.name.clone(), att.bytes.clone())
-                    };
-                    s.pending.set_state(id, PendingState::Uploading);
-                    Some((id, name, bytes))
-                })
-                .collect();
-            (
-                entry, selected, ttype, text, tx, rt, client, own_uid, reply_to, pending,
-            )
-        };
-        let (_entry, tid, ttype, text, tx, rt, client, own_uid, reply_to, pending) = payload;
-        let has_text = !text.trim().is_empty();
-        if !has_text && pending.is_empty() {
-            return;
-        }
-        // Don't clear the entry yet: only clear after a successful send so a
-        // failure doesn't destroy the draft.
-        let Some(client) = client else { return };
-        if !pending.is_empty() {
-            Self::render_pending(me);
-        }
-        // Pending clipboard images go through the same upload pipeline as
-        // picked files, straight from memory (no temporary files).
-        for (id, name, bytes) in pending {
-            let client = client.clone();
-            let tx = tx.clone();
-            let tid = tid.clone();
-            rt.spawn(async move {
-                let upload = zca_rust::Upload::bytes(name, bytes);
-                match client.send_attachment(&tid, ttype, upload, "").await {
-                    Ok(sent) => {
-                        let _ = tx.unbounded_send(UiEvent::AttachmentSent {
-                            id,
-                            file_name: sent.file_name,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.unbounded_send(UiEvent::AttachmentSendFailed {
-                            id,
-                            reason: e.to_string(),
-                        });
-                    }
-                }
-            });
-        }
-        if !has_text {
-            return;
-        }
-        rt.spawn(async move {
-            let send_result = match reply_to.as_ref() {
-                Some(target) => {
-                    client
-                        .send_quote(&tid, ttype, &text, &target.reference())
-                        .await
-                }
-                None => client.send_text(&tid, ttype, &text).await,
-            };
-            match send_result {
-                Ok(sent) => {
-                    // Clear the composer only now that the send succeeded.
-                    let _ = tx.unbounded_send(UiEvent::SendSucceeded { text: text.clone() });
-                    // Show our own message right away; the server echo dedupes
-                    // against it in the ingest path (same msg id). Without an
-                    // id we wait for the echo.
-                    if let Some(msg_id) = sent.msg_id.filter(|id| !id.is_empty()) {
-                        let quote = reply_to.as_ref().map(|q| zca_rust::Quote {
-                            owner_id: Some(q.uid_from.clone()),
-                            from_name: Some(q.d_name.clone()),
-                            text: match &q.content {
-                                zca_rust::Content::Text(t) => Some(t.clone()),
-                                _ => None,
-                            },
-                            msg_id: Some(q.msg_id.clone()),
-                            cli_msg_id: Some(q.cli_msg_id.clone()),
-                        });
-                        let msg = ZaloMessage {
-                            msg_id,
-                            cli_msg_id: sent.client_id.to_string(),
-                            uid_from: own_uid,
-                            id_to: tid.clone(),
-                            d_name: String::new(),
-                            ts: chrono::Utc::now().timestamp_millis(),
-                            msg_type: "webchat".into(),
-                            thread_id: tid.clone(),
-                            thread_type: ttype,
-                            is_self: true,
-                            content: zca_rust::Content::Text(text),
-                            quote,
-                            mentions: Vec::new(),
-                            mentions_me: false,
-                            ttl: 0,
-                            property_ext: serde_json::Value::Null,
-                            raw: sent.raw,
-                        };
-                        let _ = tx.unbounded_send(UiEvent::Message(std::boxed::Box::new(msg)));
-                    }
-                }
-                Err(e) => {
-                    // Restore the draft if the user hasn't typed anything newer.
-                    let _ = tx.unbounded_send(UiEvent::SendFailed {
-                        draft: text,
-                        reason: e.to_string(),
-                    });
-                }
-            }
-        });
-    }
-
-    /// Rebuild the pending-attachment strip above the composer from state.
-    pub fn render_pending(me: &Rc<RefCell<Self>>) {
-        let s = me.borrow();
-        let Some(main) = &s.main else { return };
-        let container = main.pending_box.clone();
-        let scroll = main.pending_scroll.clone();
-        while let Some(child) = container.first_child() {
-            container.remove(&child);
-        }
-        for att in s.pending.items() {
-            let texture = s.pending_textures.get(&att.id);
-            container.append(&pending_item_widget(att, texture, &s.tx));
-        }
-        scroll.set_visible(!s.pending.is_empty());
-    }
-}
-
-/// One pending attachment in the composer strip: a 72×72 thumbnail with a
-/// remove button, a spinner while uploading, and an error frame on failure.
-fn pending_item_widget(
-    att: &PendingAttachment,
-    texture: Option<&gtk4::gdk::Texture>,
-    tx: &futures_channel::mpsc::UnboundedSender<UiEvent>,
-) -> Box {
-    let pic = match texture {
-        Some(t) => Picture::for_paintable(t),
-        None => Picture::new(),
-    };
-    pic.set_content_fit(gtk4::ContentFit::Cover);
-    pic.set_size_request(72, 72);
-    pic.add_css_class("pending-thumb");
-    pic.set_overflow(Overflow::Hidden);
-
-    let overlay = gtk4::Overlay::new();
-    overlay.set_child(Some(&pic));
-
-    if matches!(att.state, PendingState::Uploading) {
-        let spinner = Spinner::new();
-        spinner.set_halign(Align::Center);
-        spinner.set_valign(Align::Center);
-        spinner.start();
-        overlay.add_overlay(&spinner);
-    }
-
-    let remove = Button::from_icon_name("window-close-symbolic");
-    remove.add_css_class("flat");
-    remove.add_css_class("circular");
-    remove.add_css_class("pending-remove");
-    remove.set_halign(Align::End);
-    remove.set_valign(Align::Start);
-    remove.set_tooltip_text(Some("Remove"));
-    let id = att.id;
-    let tx = tx.clone();
-    remove.connect_clicked(move |_| {
-        let _ = tx.unbounded_send(UiEvent::RemovePending { id });
-    });
-    overlay.add_overlay(&remove);
-
-    let frame = Box::new(Orientation::Vertical, 0);
-    if matches!(att.state, PendingState::Failed(_)) {
-        frame.add_css_class("pending-failed");
-        if let PendingState::Failed(reason) = &att.state {
-            frame.set_tooltip_text(Some(&format!(
-                "Upload failed: {reason} — press Send to retry, or remove"
-            )));
-        }
-    } else {
-        frame.set_tooltip_text(Some(&att.name));
-    }
-    frame.append(&overlay);
-    frame
-}
-
-/// Set the picture's explicit size request from the texture's aspect ratio:
-/// width capped at `max_w` (never upscaled), height proportional and clamped
-/// to [min_h, max_h]. With `content-fit: contain` the paintable letterboxes
-/// inside this box, so the image is never sliced. `queue_resize` makes the
-/// list recalculate the row height once the async texture arrives.
-fn fit_image_size(pic: &Picture, w: i32, h: i32, max_w: i32, min_h: i32, max_h: i32) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let scale = (max_w as f64 / w as f64)
-        .min(max_h as f64 / h as f64)
-        .min(1.0);
-    let nw = ((w as f64) * scale).round().max(1.0) as i32;
-    let nh = (((h as f64) * scale).round() as i32).clamp(min_h.max(1), max_h);
-    pic.set_size_request(nw, nh);
-    pic.queue_resize();
-}
-
-/// One image in a message row: the picture plus the spinner shown while the
-/// download runs, and the bounds used to size the picture once loaded.
-struct ImageSlot {
-    pic: Picture,
-    spinner: Spinner,
-    max_w: i32,
-    min_h: i32,
-    max_h: i32,
 }
 
 fn on_ready(me: &Rc<RefCell<AppState>>, client: Client, uid: String) {
@@ -1778,6 +1643,7 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
         reply_close,
         back_btn,
         info_btn,
+        new_chat_btn,
         window,
     ) = {
         let s = me.borrow();
@@ -1795,6 +1661,7 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
             m.reply_close.clone(),
             m.back_btn.clone(),
             m.info_btn.clone(),
+            m.new_chat_btn.clone(),
             m.window.clone(),
         )
     };
@@ -1806,6 +1673,11 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
         if !tid.is_empty() {
             me_act.borrow_mut().select_thread(&tid);
         }
+    });
+
+    let me_new_chat = me.clone();
+    new_chat_btn.connect_clicked(move |_| {
+        me_new_chat.borrow_mut().open_new_chat_dialog();
     });
 
     // Single click. Guarded: rebuilding the sidebar changes the selection
@@ -1839,10 +1711,10 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
         });
 
     let me_entry = me.clone();
-    entry.connect_activate(move |_| AppState::send_current(&me_entry));
+    entry.connect_activate(move |_| composer::send_current(&me_entry));
 
     let me_send = me.clone();
-    send.connect_clicked(move |_| AppState::send_current(&me_send));
+    send.connect_clicked(move |_| composer::send_current(&me_send));
 
     // Attachment dialog: send image or file
     let me_attach = me.clone();
@@ -2031,565 +1903,17 @@ fn wire_main_actions(me: &Rc<RefCell<AppState>>) {
     }
     window.add_controller(keys);
 
-    // Ctrl+V in the composer: attach a clipboard image when the clipboard has
-    // one; otherwise the event propagates and normal text paste happens.
-    clipboard::install_paste_shortcut(&me, window.upcast_ref::<Widget>(), &entry);
-}
+    // Ctrl+V in the composer: attach a clipboard image or copied files when
+    // the clipboard has them; otherwise the event propagates and normal text
+    // paste happens. The entry's own paste-clipboard signal (right-click menu
+    // Paste) runs the same check.
+    clipboard::install_paste_shortcut(me, window.upcast_ref::<Widget>(), &entry);
+    clipboard::install_paste_signal(me, &entry);
 
-/// Decoration for one row: delivery receipt and reactions.
-struct RowDeco {
-    receipt: Receipt,
-    reactions: Vec<ReactionEntry>,
-}
-
-/// What a row needs to build its action popovers (right-click reactions).
-struct RowCtx<'a> {
-    thread_id: &'a str,
-    thread_type: ThreadType,
-    client: Option<Client>,
-    image_client: reqwest::Client,
-    rt: tokio::runtime::Handle,
-    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
-}
-
-/// A downloadable attachment button waiting to be wired to the save task.
-struct SaveTarget {
-    msg_id: String,
-    url: String,
-    filename: String,
-    button: Button,
-}
-
-/// Build one message row; returns image targets to download: (slot, url),
-/// and attachment cards to wire: (msg id, url, filename, button).
-fn message_row(
-    m: &ZaloMessage,
-    deco: RowDeco,
-    ctx: &RowCtx,
-) -> (Widget, Vec<(ImageSlot, String)>, Vec<SaveTarget>) {
-    let mut images: Vec<(ImageSlot, String)> = Vec::new();
-    let mut saves: Vec<SaveTarget> = Vec::new();
-
-    let content = gtk4::Box::new(Orientation::Vertical, 4);
-    match &m.content {
-        zca_rust::Content::Text(text) => content.append(&message_label(text)),
-        zca_rust::Content::Sticker(s) => {
-            if let Some(url) = s.url.clone() {
-                let slot = add_image_slot(&content, &m.msg_id, &url, ctx, 128, 0, 128);
-                images.push((slot, url));
-            } else {
-                content.append(&message_label("[Sticker]"));
-            }
-        }
-        zca_rust::Content::Gif(g) => {
-            if let Some(url) = g.thumb.clone().or(g.url.clone()) {
-                let slot = add_image_slot(&content, &m.msg_id, &url, ctx, 240, 0, 240);
-                images.push((slot, url));
-            } else {
-                content.append(&message_label("[GIF]"));
-            }
-        }
-        zca_rust::Content::Attachment(a) => match a.kind {
-            zca_rust::AttachmentKind::Image => {
-                let url = a.card.url().map(String::from);
-                if let Some(url) = url {
-                    let slot = add_image_slot(
-                        &content,
-                        &m.msg_id,
-                        &url,
-                        ctx,
-                        MAX_IMAGE_W,
-                        MIN_IMAGE_H,
-                        MAX_IMAGE_H,
-                    );
-                    images.push((slot, url));
-                } else {
-                    content.append(&message_label("[Photo]"));
-                }
-            }
-            zca_rust::AttachmentKind::Video => {
-                let name = a.card.title.clone().unwrap_or_else(|| "video".into());
-                if let Some((card, save)) = attachment_card(
-                    m.msg_id.clone(),
-                    "video-x-generic-symbolic",
-                    "Video",
-                    &name,
-                    a.card.href.clone(),
-                ) {
-                    content.append(&card);
-                    saves.push(save);
-                } else {
-                    content.append(&message_label("[Video]"));
-                }
-            }
-            zca_rust::AttachmentKind::Audio => {
-                let name = a.card.title.clone().unwrap_or_else(|| "voice".into());
-                if let Some((card, save)) = attachment_card(
-                    m.msg_id.clone(),
-                    "audio-x-generic-symbolic",
-                    "Voice message",
-                    &name,
-                    a.card.href.clone(),
-                ) {
-                    content.append(&card);
-                    saves.push(save);
-                } else {
-                    content.append(&message_label("[Voice message]"));
-                }
-            }
-            zca_rust::AttachmentKind::File => {
-                let name = a.card.title.clone().unwrap_or_else(|| "file".into());
-                if let Some((card, save)) = attachment_card(
-                    m.msg_id.clone(),
-                    "text-x-generic-symbolic",
-                    "File",
-                    &name,
-                    a.card.href.clone(),
-                ) {
-                    content.append(&card);
-                    saves.push(save);
-                } else {
-                    content.append(&message_label(&format!("[File] {name}")));
-                }
-            }
-            _ => {
-                if let Some((card, save)) = attachment_card(
-                    m.msg_id.clone(),
-                    "text-x-generic-symbolic",
-                    "Attachment",
-                    "attachment",
-                    a.card.href.clone(),
-                ) {
-                    content.append(&card);
-                    saves.push(save);
-                } else {
-                    content.append(&message_label("[Attachment]"));
-                }
-            }
-        },
-        zca_rust::Content::Link(card) => {
-            let title = card.title.as_deref().unwrap_or("Link");
-            content.append(&message_label(&format!("[Link] {title}")));
-            if let Some(desc) = card.description.as_deref().filter(|d| !d.is_empty()) {
-                content.append(&message_label(desc));
-            }
-        }
-        zca_rust::Content::Call { duration_secs } => {
-            let text = match duration_secs {
-                Some(s) => format!("[Call] {}:{:02}", s / 60, s % 60),
-                None => "[Call]".to_string(),
-            };
-            content.append(&message_label(&text));
-        }
-        zca_rust::Content::Notice { title } => {
-            content.append(&message_label(&format!("[{title}]")))
-        }
-        // `Content` is non-exhaustive upstream.
-        _ => content.append(&message_label("[Unsupported message]")),
-    }
-
-    let bubble = gtk4::Box::new(Orientation::Vertical, 4);
-    bubble.add_css_class("bubble");
-    if m.is_self {
-        bubble.add_css_class("own");
-    }
-    bubble.append(&content);
-
-    let sender = if m.is_self {
-        "You".to_string()
-    } else {
-        m.d_name.clone()
-    };
-    // Receipt ticks go on own messages: "You · 12:30 ✓✓".
-    let meta_text = if m.is_self {
-        format!("{sender} · {} {}", time_str(m.ts), deco.receipt.marks())
-    } else {
-        format!("{sender} · {}", time_str(m.ts))
-    };
-    let meta = Label::new(Some(&meta_text));
-    meta.set_halign(if m.is_self { Align::End } else { Align::Start });
-    meta.add_css_class("caption");
-
-    // The row is a vertical box: the sender/timestamp header is always the
-    // first child, so it sits above the bubble/photo and can never overlap
-    // them. halign END for own messages, START for incoming.
-    let root = gtk4::Box::new(Orientation::Vertical, 4);
-    root.set_halign(if m.is_self { Align::End } else { Align::Start });
-    root.set_margin_top(6);
-    root.set_margin_bottom(6);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-    root.append(&meta);
-    root.append(&bubble);
-
-    // Reaction summary: one pill per icon with the number of people.
-    if !deco.reactions.is_empty() {
-        let mut icons: Vec<(String, String, usize)> = Vec::new(); // (icon code, emoji, count)
-        let emoji = |code: &str| {
-            REACTION_PANEL
-                .iter()
-                .find(|(c, _)| *c == code)
-                .map(|(_, e)| e.to_string())
-                .unwrap_or_else(|| code.to_string())
-        };
-        for re in &deco.reactions {
-            match icons.iter_mut().find(|(c, _, _)| *c == re.icon) {
-                Some((_, _, n)) => *n += 1,
-                None => icons.push((re.icon.clone(), emoji(&re.icon), 1)),
-            }
-        }
-        let pills = gtk4::Box::new(Orientation::Horizontal, 4);
-        pills.set_halign(if m.is_self { Align::End } else { Align::Start });
-        pills.set_margin_start(10);
-        pills.set_margin_end(10);
-        for (_, emoji, count) in icons {
-            let text = if count > 1 {
-                format!("{emoji} {count}")
-            } else {
-                emoji
-            };
-            let pill = Label::new(Some(&text));
-            pill.add_css_class("reaction-pill");
-            pills.append(&pill);
-        }
-        root.append(&pills);
-    }
-
-    // Right-click opens the message menu (reactions, reply, recall).
-    if let Some(client) = ctx.client.clone() {
-        let picker = reaction_picker(ctx, m, client);
-        picker.set_parent(&root);
-        let gesture = gtk4::GestureClick::new();
-        gesture.set_button(3);
-        let p = picker.clone();
-        gesture.connect_released(move |_, _, _, _| {
-            p.popup();
-        });
-        root.add_controller(gesture);
-    }
-
-    (root.upcast(), images, saves)
-}
-
-/// The right-click reaction and action picker (reactions, reply, copy, recall).
-fn reaction_picker(ctx: &RowCtx, m: &ZaloMessage, client: Client) -> gtk4::Popover {
-    let pop = gtk4::Popover::new();
-    pop.set_autohide(true);
-
-    let container = gtk4::Box::new(Orientation::Vertical, 6);
-    container.set_margin_top(6);
-    container.set_margin_bottom(6);
-    container.set_margin_start(6);
-    container.set_margin_end(6);
-
-    let reaction_row = gtk4::Box::new(Orientation::Horizontal, 2);
-    let client_panel = client.clone();
-    let msg_id = &m.msg_id;
-    let cli_msg_id = &m.cli_msg_id;
-    for (code, emoji) in REACTION_PANEL {
-        let label = Button::new();
-        label.set_label(emoji);
-        label.add_css_class("flat");
-        label.add_css_class("reaction-btn");
-        let tid = ctx.thread_id.to_string();
-        let ttype = ctx.thread_type;
-        let msg = msg_id.to_string();
-        let cli = cli_msg_id.to_string();
-        let tx = ctx.tx.clone();
-        let rt = ctx.rt.clone();
-        let client = client_panel.clone();
-        let pop_close = pop.clone();
-        label.connect_clicked(move |_| {
-            let (client, tid, msg, cli, tx) = (
-                client.clone(),
-                tid.clone(),
-                msg.clone(),
-                cli.clone(),
-                tx.clone(),
-            );
-            let icon = ReactionIcon::from_code(code);
-            rt.spawn(async move {
-                send_reaction(&client, &tid, ttype, &msg, &cli, &icon, tx).await;
-            });
-            pop_close.popdown();
-        });
-        reaction_row.append(&label);
-    }
-    let remove = Button::new();
-    remove.set_label("✕");
-    remove.add_css_class("flat");
-    remove.set_tooltip_text(Some("Remove reaction"));
-    let tid = ctx.thread_id.to_string();
-    let ttype = ctx.thread_type;
-    let msg = msg_id.to_string();
-    let cli = cli_msg_id.to_string();
-    let tx = ctx.tx.clone();
-    let rt = ctx.rt.clone();
-    let pop_close = pop.clone();
-    let client_remove = client.clone();
-    remove.connect_clicked(move |_| {
-        let (client, tid, msg, cli, tx) = (
-            client_remove.clone(),
-            tid.clone(),
-            msg.clone(),
-            cli.clone(),
-            tx.clone(),
-        );
-        rt.spawn(async move {
-            send_reaction(&client, &tid, ttype, &msg, &cli, &ReactionIcon::None, tx).await;
-        });
-        pop_close.popdown();
-    });
-    reaction_row.append(&remove);
-    container.append(&reaction_row);
-
-    // Separator
-    let sep = gtk4::Separator::new(Orientation::Horizontal);
-    container.append(&sep);
-
-    // Action buttons list
-    let actions = gtk4::Box::new(Orientation::Vertical, 2);
-
-    // Reply action
-    let reply_btn = Button::with_label("Reply (Trả lời)");
-    reply_btn.add_css_class("flat");
-    reply_btn.set_halign(Align::Fill);
-    let tx_reply = ctx.tx.clone();
-    let m_reply = m.clone();
-    let pop_reply = pop.clone();
-    reply_btn.connect_clicked(move |_| {
-        let _ = tx_reply.unbounded_send(UiEvent::SetReplyingTo(std::boxed::Box::new(
-            m_reply.clone(),
-        )));
-        pop_reply.popdown();
-    });
-    actions.append(&reply_btn);
-
-    // Copy text action
-    if let zca_rust::Content::Text(text) = &m.content {
-        let copy_btn = Button::with_label("Copy text");
-        copy_btn.add_css_class("flat");
-        copy_btn.set_halign(Align::Fill);
-        let t = text.clone();
-        let pop_copy = pop.clone();
-        copy_btn.connect_clicked(move |_| {
-            if let Some(display) = gtk4::gdk::Display::default() {
-                display.clipboard().set_text(&t);
-            }
-            pop_copy.popdown();
-        });
-        actions.append(&copy_btn);
-    }
-
-    // Recall action (only for our own messages)
-    if m.is_self {
-        let recall_btn = Button::with_label("Recall (Thu hồi)");
-        recall_btn.add_css_class("flat");
-        recall_btn.add_css_class("destructive-action");
-        recall_btn.set_halign(Align::Fill);
-        let client_undo = client.clone();
-        let tid_undo = ctx.thread_id.to_string();
-        let ttype_undo = ctx.thread_type;
-        let msg_undo = msg_id.to_string();
-        let cli_undo = cli_msg_id.to_string();
-        let tx_undo = ctx.tx.clone();
-        let rt_undo = ctx.rt.clone();
-        let pop_undo = pop.clone();
-        recall_btn.connect_clicked(move |_| {
-            let (client, tid, msg, cli, tx) = (
-                client_undo.clone(),
-                tid_undo.clone(),
-                msg_undo.clone(),
-                cli_undo.clone(),
-                tx_undo.clone(),
-            );
-            rt_undo.spawn(async move {
-                match client.undo(&tid, ttype_undo, &msg, &cli).await {
-                    Ok(()) => {
-                        let _ = tx.unbounded_send(UiEvent::Undo {
-                            thread_id: tid,
-                            msg_id: Some(msg),
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.unbounded_send(UiEvent::Notice {
-                            text: format!("Recall failed: {e}"),
-                        });
-                    }
-                }
-            });
-            pop_undo.popdown();
-        });
-        actions.append(&recall_btn);
-    }
-
-    container.append(&actions);
-    pop.set_child(Some(&container));
-    pop
-}
-
-/// Send one reaction over zca-rs and report failures back to the UI. The
-/// server confirmation arrives as an event and applies the change locally.
-async fn send_reaction(
-    client: &Client,
-    tid: &str,
-    ttype: ThreadType,
-    msg_id: &str,
-    cli_msg_id: &str,
-    icon: &ReactionIcon,
-    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
-) {
-    if let Err(e) = client
-        .add_reaction(tid, ttype, msg_id, cli_msg_id, icon)
-        .await
-    {
-        let _ = tx.unbounded_send(UiEvent::Notice {
-            text: format!("Reaction failed: {e}"),
-        });
-    }
-}
-
-/// An attachment card for a non-image attachment with a download URL:
-/// kind icon, title and filename, plus a save button. Returns the card and
-/// the save target to wire, or None when there is no download URL.
-fn attachment_card(
-    msg_id: String,
-    icon_name: &str,
-    kind_label: &str,
-    filename: &str,
-    href: Option<String>,
-) -> Option<(gtk4::Box, SaveTarget)> {
-    let url = href?;
-    let card = gtk4::Box::new(Orientation::Horizontal, 10);
-    card.add_css_class("attachment-card");
-
-    let icon = gtk4::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(24);
-    icon.set_valign(Align::Center);
-    card.append(&icon);
-
-    let texts = gtk4::Box::new(Orientation::Vertical, 2);
-    texts.set_hexpand(true);
-    texts.set_valign(Align::Center);
-    let title = Label::new(Some(&format!("{kind_label}: {filename}")));
-    title.set_halign(Align::Start);
-    title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    title.add_css_class("heading");
-    texts.append(&title);
-    let sub = Label::new(Some("Tap save to download"));
-    sub.set_halign(Align::Start);
-    sub.add_css_class("dim-label");
-    sub.add_css_class("caption");
-    texts.append(&sub);
-    card.append(&texts);
-
-    let button = Button::from_icon_name("document-save-symbolic");
-    button.add_css_class("flat");
-    button.set_valign(Align::Center);
-    button.set_tooltip_text(Some("Save"));
-    card.append(&button);
-
-    Some((
-        card,
-        SaveTarget {
-            msg_id,
-            url,
-            filename: filename.to_string(),
-            button,
-        },
-    ))
-}
-
-fn message_label(text: &str) -> Label {
-    let label = Label::new(Some(text));
-    label.set_wrap(true);
-    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    label.set_xalign(0.0);
-    label.set_selectable(true);
-    label.set_max_width_chars(60);
-    label
-}
-
-fn open_lightbox(texture: &gtk4::gdk::Texture) {
-    let win = gtk4::Window::builder()
-        .title("Photo")
-        .default_width(700)
-        .default_height(500)
-        .build();
-    let pic = Picture::for_paintable(texture);
-    pic.set_can_shrink(true);
-    let scroll = ScrolledWindow::builder().child(&pic).build();
-    win.set_child(Some(&scroll));
-    win.present();
-}
-
-/// Add an image slot to a message row: a rounded picture with a spinner
-/// overlay while the download runs. Clicking a loaded image opens the
-/// lightbox; clicking a failed one retries the download.
-fn add_image_slot(
-    container: &gtk4::Box,
-    msg_id: &str,
-    url: &str,
-    ctx: &RowCtx,
-    max_w: i32,
-    min_h: i32,
-    max_h: i32,
-) -> ImageSlot {
-    let pic = Picture::new();
-    pic.set_content_fit(gtk4::ContentFit::Contain);
-    pic.set_can_shrink(true);
-    // Placeholder box while the download runs: full max width, minimum
-    // height, so the row has a stable height before the texture arrives.
-    pic.set_size_request(max_w, min_h.max(96));
-    pic.add_css_class("image-frame");
-    pic.set_overflow(Overflow::Hidden);
-
-    let spinner = Spinner::new();
-    spinner.set_halign(Align::Center);
-    spinner.set_valign(Align::Center);
-    spinner.start();
-
-    let overlay = gtk4::Overlay::new();
-    overlay.set_child(Some(&spinner));
-    overlay.add_overlay(&pic);
-
-    // Clamp the photo container to the max width; the row's own halign
-    // (END for own, START for incoming) positions the whole bubble.
-    let clamp = adw::Clamp::builder()
-        .maximum_size(max_w)
-        .tightening_threshold(max_w)
-        .child(&overlay)
-        .build();
-    clamp.set_halign(Align::Start);
-    container.append(&clamp);
-
-    let click = gtk4::GestureClick::new();
-    let pic_click = pic.clone();
-    let msg_id = msg_id.to_string();
-    let url = url.to_string();
-    let tx = ctx.tx.clone();
-    click.connect_released(move |_, _, _, _| {
-        if let Some(paintable) = pic_click.paintable() {
-            if let Some(texture) = paintable.downcast_ref::<gtk4::gdk::Texture>() {
-                open_lightbox(texture);
-                return;
-            }
-        }
-        // No image yet (still loading or failed): retry the download.
-        let _ = tx.unbounded_send(UiEvent::RetryImage {
-            msg_id: msg_id.clone(),
-            url: url.clone(),
-        });
-    });
-    pic.add_controller(click);
-
-    ImageSlot {
-        pic,
-        spinner,
-        max_w,
-        min_h,
-        max_h,
-    }
+    // Drag-and-drop: files or images dropped anywhere on the window are
+    // queued as pending attachments through the same pipeline.
+    let tx = me.borrow().tx.clone();
+    ingest::install_drop_target(window.upcast_ref::<Widget>(), tx);
 }
 
 pub fn preview_text(content: &zca_rust::Content, is_self: bool) -> String {
@@ -2655,7 +1979,8 @@ mod tests {
     /// warning. Skipped when no display is available (CI without X/Wayland).
     #[test]
     fn stylesheet_parses_without_errors() {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let _guard = crate::ui::GTK_TEST_LOCK.lock().unwrap();
+        if !crate::ui::clipboard::gtk_available() {
             eprintln!("skipping CSS parse test: no display");
             return;
         }

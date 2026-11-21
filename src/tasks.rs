@@ -336,6 +336,70 @@ async fn contacts_task(client: Client, tx: futures_channel::mpsc::UnboundedSende
     let _ = tx.unbounded_send(UiEvent::Contacts { friends, groups });
 }
 
+/// Look up a user by phone number for the New Chat dialog.
+pub async fn find_user(
+    client: Client,
+    phone: String,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
+    match client.find_user(&phone).await {
+        Ok(user) => {
+            let _ = tx.unbounded_send(UiEvent::UserFound { user });
+        }
+        Err(error) => {
+            let _ = tx.unbounded_send(UiEvent::UserLookupFailed {
+                reason: error.to_string(),
+            });
+        }
+    }
+}
+
+/// Send a friend request to a user found by phone number.
+pub async fn send_friend_request(
+    client: Client,
+    uid: String,
+    message: String,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
+    match client.send_friend_request(&uid, &message).await {
+        Ok(()) => {
+            let _ = tx.unbounded_send(UiEvent::FriendRequestFinished {
+                reason: "Friend request sent.".into(),
+            });
+        }
+        Err(error) => {
+            let _ = tx.unbounded_send(UiEvent::FriendRequestFinished {
+                reason: format!("Friend request failed: {error}"),
+            });
+        }
+    }
+}
+
+/// Create a group and report its id to the UI.
+pub async fn create_group(
+    client: Client,
+    name: Option<String>,
+    members: Vec<String>,
+    avatar_path: Option<std::path::PathBuf>,
+    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
+    let avatar = avatar_path.map(zca_rust::Upload::path);
+    match client.create_group(&members, name.as_deref(), avatar).await {
+        Ok(group) => {
+            let _ = tx.unbounded_send(UiEvent::GroupCreated {
+                group_id: group.group_id,
+                name: name.unwrap_or_else(|| "New group".into()),
+                avatar_error: group.avatar_error,
+            });
+        }
+        Err(error) => {
+            let _ = tx.unbounded_send(UiEvent::GroupCreationFailed {
+                reason: error.to_string(),
+            });
+        }
+    }
+}
+
 /// Maximum image download size (8 MiB). Images larger than this are refused
 /// to avoid buffering huge responses in memory.
 pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -455,7 +519,6 @@ pub async fn save_attachment(
         // Try exclusive creation with numbered fallbacks to avoid races.
         use futures_util::StreamExt;
         let mut stream = resp.bytes_stream();
-        let mut last_err: Option<String> = None;
         for n in 0..100u32 {
             let mut name = stem.clone();
             if n > 0 {
@@ -512,7 +575,7 @@ pub async fn save_attachment(
             }
             return Ok(path);
         }
-        Err(last_err.unwrap_or_else(|| "could not find a free filename".to_string()))
+        Err("could not find a free filename".to_string())
     }
     .await;
 
