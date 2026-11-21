@@ -36,6 +36,54 @@ pub enum UiEvent {
     Contacts {
         friends: Vec<(String, String)>,
         groups: Vec<(String, String)>,
+        avatars: Vec<(String, Option<String>)>,
+    },
+    CachedContacts(crate::contacts::Snapshot),
+    CacheOpened(crate::db::Db),
+    CacheSyncState {
+        states: Vec<crate::db::SyncState>,
+        recalls: Vec<crate::db::Recall>,
+    },
+    OpenOffline,
+
+    // New conversations
+    /// Look up a Zalo user by phone number.
+    FindUser {
+        phone: String,
+    },
+    /// The phone lookup finished. `None` means no account was found.
+    UserFound {
+        user: Option<zca_rust::UserBasic>,
+    },
+    UserLookupFailed {
+        reason: String,
+    },
+    /// Open a direct chat with a found user.
+    OpenDirect {
+        uid: String,
+        name: String,
+    },
+    /// Send a friend request to a found user.
+    SendFriendRequest {
+        uid: String,
+        message: String,
+    },
+    FriendRequestFinished {
+        reason: String,
+    },
+    /// Create a group with the selected member uids.
+    CreateGroup {
+        name: Option<String>,
+        members: Vec<String>,
+        avatar_path: Option<std::path::PathBuf>,
+    },
+    GroupCreated {
+        group_id: String,
+        name: String,
+        avatar_error: Option<String>,
+    },
+    GroupCreationFailed {
+        reason: String,
     },
 
     // History + realtime
@@ -46,10 +94,21 @@ pub enum UiEvent {
     HistoryFailed {
         thread_type: ThreadType,
     },
+    HistoryStored {
+        generation: u64,
+        thread_type: ThreadType,
+        messages: Vec<ZaloMessage>,
+    },
+    HistoryTimeout {
+        generation: u64,
+        request_id: u64,
+        thread_type: ThreadType,
+    },
     Message(Box<ZaloMessage>),
     Undo {
         thread_id: String,
         msg_id: Option<String>,
+        cli_msg_id: Option<String>,
     },
     /// One of our messages reached someone's device.
     Delivered {
@@ -70,7 +129,11 @@ pub enum UiEvent {
     },
 
     // Connection state / misc
+    SyncMessages,
     Connected,
+    Disconnected {
+        reason: String,
+    },
     Reconnecting {
         attempt: u32,
     },
@@ -92,10 +155,17 @@ pub enum UiEvent {
         thread_id: String,
         messages: Vec<crate::db::StoredMessage>,
     },
+    OlderCacheLoaded {
+        thread_id: String,
+        messages: Vec<crate::db::StoredMessage>,
+    },
+    ThreadCacheFailed {
+        thread_id: String,
+        reason: String,
+    },
 
     // Reply and composer controls
     SetReplyingTo(Box<ZaloMessage>),
-    ClearReplyingTo,
     /// A text send succeeded; the composer can be cleared.
     SendSucceeded {
         text: String,
@@ -111,22 +181,8 @@ pub enum UiEvent {
     SendAttachment {
         path: std::path::PathBuf,
     },
-    /// An upload started (progress feedback on).
-    UploadStarted {
-        path: std::path::PathBuf,
-        label: String,
-    },
-    /// An upload finished, successfully or not (progress feedback off).
-    UploadDone {
-        path: std::path::PathBuf,
-        result: Result<String, String>,
-    },
     SendSticker(Box<zca_rust::Sticker>),
     StickerSearchResults(Vec<zca_rust::Sticker>),
-    StickerSearchFailed {
-        keyword: String,
-        reason: String,
-    },
 
     // Group details panel
     GroupInfoLoaded {
@@ -167,6 +223,13 @@ pub enum UiEvent {
     /// An image was read off the system clipboard (Ctrl+V in the composer).
     /// `bytes` are the raw image bytes; the UI decodes the preview texture.
     ClipboardImage {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    /// A file was copied to the clipboard (file manager) or dropped onto the
+    /// window; its bytes were read asynchronously and are staged in memory.
+    ClipboardFile {
         name: String,
         mime: String,
         bytes: Vec<u8>,

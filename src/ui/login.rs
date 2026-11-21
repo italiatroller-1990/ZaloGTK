@@ -8,6 +8,7 @@ use libadwaita::prelude::*;
 
 pub struct LoginUi {
     pub window: adw::ApplicationWindow,
+    pub offline: gtk4::Button,
     qr: Picture,
     status: Label,
     error: Label,
@@ -72,12 +73,15 @@ impl LoginUi {
         root.append(&qr_card);
         root.append(&status);
         root.append(&error);
+        let offline = gtk4::Button::with_label("Browse saved messages");
+        root.append(&offline);
         view.set_content(Some(&root));
 
         window.set_content(Some(&view));
         window.present();
         Self {
             window,
+            offline,
             qr,
             status,
             error,

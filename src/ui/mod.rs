@@ -1,5 +1,6 @@
 //! The GTK side: the application state, event handling and message rendering.
 
+pub mod avatars;
 pub mod chat_status;
 pub mod clipboard;
 pub mod composer;
@@ -12,11 +13,9 @@ pub mod message_rows;
 pub mod new_chat;
 pub mod pending_ui;
 pub mod sidebar;
-
-/// GTK and GLib allow only one thread to own their default main context.
-/// Tests that exercise widgets or main-context futures serialize on this lock.
+mod synchronization;
 #[cfg(test)]
-pub(crate) static GTK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) mod test_support;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -63,7 +62,18 @@ pub struct AppState {
     client: Option<Client>,
     own_uid: String,
     friends: DisplayNames,
+    avatars: Rc<RefCell<avatars::AvatarStore>>,
     groups: DisplayNames,
+    cached_contacts: Option<crate::contacts::Snapshot>,
+    recalls: Vec<db::Recall>,
+    sync_watermarks: HashMap<ThreadType, i64>,
+    catchups: HashMap<ThreadType, crate::sync::CatchUp>,
+    sync_generation: u64,
+    history_requests: HashMap<ThreadType, u64>,
+    sync_connected: bool,
+    sync_action: Option<gtk4::gio::SimpleAction>,
+    manual_sync: Option<synchronization::ManualSync>,
+    cache_exhausted: HashSet<String>,
     convs: Vec<Conversation>,
     threads: HashMap<String, Thread>,
     /// Cached conversation metadata (last activity, read cursor) for threads
@@ -128,6 +138,7 @@ impl AppState {
         Self {
             app,
             tx,
+            avatars: avatars::AvatarStore::new(rt.clone()),
             rt,
             login: None,
             main: None,
@@ -136,6 +147,16 @@ impl AppState {
             own_uid: String::new(),
             friends: HashMap::new(),
             groups: HashMap::new(),
+            cached_contacts: None,
+            recalls: Vec::new(),
+            sync_watermarks: HashMap::new(),
+            catchups: HashMap::new(),
+            sync_generation: 0,
+            history_requests: HashMap::new(),
+            sync_connected: false,
+            sync_action: None,
+            manual_sync: None,
+            cache_exhausted: HashSet::new(),
             convs: Vec::new(),
             threads: HashMap::new(),
             cached_meta: HashMap::new(),
@@ -167,6 +188,26 @@ impl AppState {
             return;
         }
 
+        if matches!(ev, UiEvent::OpenOffline) {
+            open_offline(me);
+            return;
+        }
+        if me.borrow().main.is_some()
+            && me.borrow().client.is_none()
+            && matches!(
+                ev,
+                UiEvent::QrGenerated { .. }
+                    | UiEvent::QrExpired
+                    | UiEvent::QrScanned { .. }
+                    | UiEvent::QrFailed { .. }
+                    | UiEvent::SessionExpired
+                    | UiEvent::SessionFailed { .. }
+                    | UiEvent::LoginStatus { .. }
+            )
+        {
+            return;
+        }
+
         // Login-window events: make sure the window exists to show them.
         match &ev {
             UiEvent::QrGenerated { .. }
@@ -189,7 +230,66 @@ impl AppState {
         {
             let mut st = me.borrow_mut();
             match ev {
-                UiEvent::Ready { .. } => unreachable!(),
+                UiEvent::Ready { .. } | UiEvent::OpenOffline => unreachable!(),
+                UiEvent::CacheOpened(db) => st.db = Some(Arc::new(db)),
+                UiEvent::CachedContacts(snapshot) => {
+                    if !st.own_uid.is_empty() && st.own_uid == snapshot.own_uid {
+                        st.friends.extend(snapshot.friends.clone());
+                        st.groups.extend(snapshot.groups.clone());
+                        avatars::AvatarStore::update(&st.avatars, snapshot.avatars.clone());
+                        st.rebuild_sidebar();
+                    }
+                    st.cached_contacts = Some(snapshot);
+                }
+                UiEvent::CacheSyncState { states, recalls } => {
+                    st.recalls.extend(recalls);
+                    for state in states {
+                        let tt = db::thread_type_from_code(state.thread_type);
+                        st.sync_watermarks.insert(tt, state.newest_ts);
+                        if let Some(cursor) = state.older_cursor {
+                            st.history_cursor.insert(tt, cursor);
+                        }
+                    }
+                }
+                UiEvent::HistoryTimeout {
+                    generation,
+                    request_id,
+                    thread_type,
+                } => {
+                    if generation == st.sync_generation
+                        && st.history_requests.get(&thread_type) == Some(&request_id)
+                        && st.history.type_state(thread_type).inflight_for.is_some()
+                    {
+                        st.apply_history_failed(thread_type);
+                        st.set_status("Message synchronization timed out — select the chat or use Retry to try again");
+                    }
+                }
+                UiEvent::HistoryStored {
+                    generation,
+                    thread_type,
+                    messages,
+                } => {
+                    if generation == st.sync_generation {
+                        st.apply_history_page(thread_type, messages);
+                    }
+                }
+                UiEvent::OlderCacheLoaded {
+                    thread_id,
+                    messages,
+                } => {
+                    if messages.len() < CACHE_RESTORE_LIMIT as usize {
+                        st.cache_exhausted.insert(thread_id.clone());
+                    }
+                    st.apply_cached_messages(&thread_id, messages);
+                }
+                UiEvent::ThreadCacheFailed { thread_id, reason } => {
+                    st.cache_loading.remove(&thread_id);
+                    if let Some(thread) = st.threads.get_mut(&thread_id) {
+                        thread.history.finish_failure();
+                    }
+                    st.set_status(&format!("Could not restore cached messages: {reason}"));
+                    st.refresh_chat();
+                }
                 UiEvent::QrGenerated { png, .. } => {
                     let l = st.login.as_ref().unwrap();
                     l.set_qr_png(&png);
@@ -226,10 +326,18 @@ impl AppState {
                 UiEvent::LoginStatus { text } => {
                     st.login.as_ref().unwrap().set_status(&text);
                 }
-                UiEvent::Contacts { friends, groups } => {
+                UiEvent::Contacts {
+                    friends,
+                    groups,
+                    avatars,
+                } => {
+                    avatars::AvatarStore::update(&st.avatars, avatars);
                     st.friends.extend(friends);
                     st.groups.extend(groups);
                     st.rebuild_sidebar();
+                    if let Some(dialog) = &st.new_chat {
+                        dialog.refresh_friends(&st.friends);
+                    }
                 }
                 UiEvent::FindUser { phone } => {
                     if let Some(client) = st.client.clone() {
@@ -243,6 +351,12 @@ impl AppState {
                     }
                 }
                 UiEvent::UserFound { user } => {
+                    if let Some(user) = &user {
+                        avatars::AvatarStore::update(
+                            &st.avatars,
+                            [(user.uid.clone(), Some(user.avatar.clone()))],
+                        );
+                    }
                     if let Some(dialog) = &st.new_chat {
                         dialog.set_busy(false);
                         dialog.set_lookup_result(user);
@@ -318,14 +432,23 @@ impl AppState {
                 UiEvent::ThreadCacheLoaded {
                     thread_id,
                     messages,
-                } => st.apply_cached_messages(&thread_id, messages),
+                } => {
+                    if messages.len() < CACHE_RESTORE_LIMIT as usize {
+                        st.cache_exhausted.insert(thread_id.clone());
+                    }
+                    st.apply_cached_messages(&thread_id, messages);
+                }
                 UiEvent::History {
                     thread_type,
                     messages,
                 } => st.apply_history(thread_type, messages),
                 UiEvent::HistoryFailed { thread_type } => st.apply_history_failed(thread_type),
                 UiEvent::Message(m) => st.ingest(*m, true),
-                UiEvent::Undo { thread_id, msg_id } => st.apply_undo(&thread_id, msg_id),
+                UiEvent::Undo {
+                    thread_id,
+                    msg_id,
+                    cli_msg_id,
+                } => st.apply_undo(&thread_id, msg_id, cli_msg_id),
                 UiEvent::Delivered { thread_id, msg_id } => {
                     st.apply_receipt(&thread_id, &[msg_id], Receipt::Delivered)
                 }
@@ -354,15 +477,32 @@ impl AppState {
                         "Could not save attachment (msg {msg_id}): {reason}"
                     ));
                 }
-                UiEvent::Connected => st.set_status("Connected"),
+                UiEvent::SyncMessages => st.sync_messages(),
+                UiEvent::Connected => {
+                    st.sync_connected = true;
+                    st.set_status("Connected");
+                    st.start_catchup();
+                }
+                UiEvent::Disconnected { reason } => {
+                    st.sync_connected = false;
+                    st.interrupt_manual_sync();
+                    st.set_status(&format!("Disconnected: {reason}"));
+                    st.update_sync_action();
+                }
                 UiEvent::Reconnecting { attempt } => {
-                    st.set_status(&format!("Reconnecting… (attempt {attempt})"))
+                    st.sync_connected = false;
+                    st.interrupt_manual_sync();
+                    st.set_status(&format!("Reconnecting… (attempt {attempt})"));
+                    st.update_sync_action();
                 }
                 UiEvent::ListenerStopped { reason } => {
+                    st.sync_connected = false;
+                    st.interrupt_manual_sync();
                     // Nothing more will arrive until the supervisor retries.
                     st.history.reset_inflight();
                     st.set_status(&format!("Connection closed: {reason} — retrying soon"));
                     st.refresh_chat();
+                    st.update_sync_action();
                 }
                 UiEvent::Notice { text } => st.set_status(&text),
                 UiEvent::SetReplyingTo(m) => {
@@ -657,6 +797,12 @@ impl AppState {
     /// Show the login window, with an initial status text.
     pub fn open_login(&mut self, status: &str) {
         let ui = LoginUi::new(&self.app);
+        let tx = self.tx.clone();
+        ui.offline.connect_clicked(move |_| {
+            let _ = tx.unbounded_send(UiEvent::OpenOffline);
+        });
+        ui.offline
+            .set_sensitive(self.db.is_some() && !self.threads.is_empty());
         ui.set_status(status);
         self.login = Some(ui);
     }
@@ -666,7 +812,12 @@ impl AppState {
         let Some(window) = self.main.as_ref().map(|main| main.window.clone()) else {
             return;
         };
-        self.new_chat = Some(NewChatDialog::new(&window, &self.friends, self.tx.clone()));
+        self.new_chat = Some(NewChatDialog::new(
+            &window,
+            &self.friends,
+            self.avatars.clone(),
+            self.tx.clone(),
+        ));
     }
 
     fn open_direct_conversation(&mut self, uid: &str, name: &str) {
@@ -731,6 +882,13 @@ impl AppState {
     /// updates exactly the UI pieces that changed.
     fn ingest(&mut self, m: ZaloMessage, persist: bool) {
         let tid = m.thread_id.clone();
+        if self.recalls.iter().any(|recall| {
+            recall.thread_id == tid
+                && ((!recall.msg_id.is_empty() && recall.msg_id == m.msg_id)
+                    || (!recall.cli_msg_id.is_empty() && recall.cli_msg_id == m.cli_msg_id))
+        }) {
+            return;
+        }
         let selected = self.selected.as_deref() == Some(tid.as_str());
         let for_db = if persist {
             Some(StoredMessage::from_message(&m))
@@ -752,13 +910,16 @@ impl AppState {
             // The open conversation is being read; the unread cursor follows.
             self.mark_read(&tid);
         }
+        let read_up_to = selected
+            .then(|| self.threads.get(&tid).map(|thread| thread.last_read_ts))
+            .flatten();
         if let Some(row) = for_db {
             if let Some(db) = self.db.clone() {
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
                     // Write failures degrade to "cache off"; the app keeps
                     // working from memory, so only tell the user once.
-                    if let Err(e) = db.put_message(&row).await {
+                    if let Err(e) = db.put_message_with_read(&row, read_up_to).await {
                         let _ = tx.unbounded_send(UiEvent::Notice {
                             text: format!("Cache write failed: {e}"),
                         });
@@ -870,15 +1031,32 @@ impl AppState {
     // ================= history paging =================
 
     /// A global history page arrived (or the request failed / returned empty).
-    fn apply_history(&mut self, tt: ThreadType, messages: Vec<ZaloMessage>) {
+    fn apply_history_page(&mut self, tt: ThreadType, messages: Vec<ZaloMessage>) {
         let page_is_empty = messages.is_empty();
         let requested_for = self.history.type_state(tt).inflight_for.clone();
-        self.history.finish_page(tt, page_is_empty);
+        let catchup_progress = self.catchups.get_mut(&tt).map(|catchup| {
+            catchup.observe(
+                messages
+                    .iter()
+                    .map(|message| (message.msg_id.clone(), message.ts)),
+            )
+        });
+        if catchup_progress.is_some() {
+            self.history.finish_failure(tt);
+        } else {
+            self.history.finish_page(tt, page_is_empty);
+        }
 
         if page_is_empty {
             // No older messages of this kind exist on the server. This is the
             // only situation that may mark conversations as done paging.
+            if let Some(catchup) = self.catchups.remove(&tt) {
+                self.sync_watermarks.insert(tt, catchup.newest_ts);
+                self.history.finish_page(tt, true);
+            }
             self.refresh_chat();
+            self.finish_manual_sync_type(tt, true);
+            self.update_sync_action();
             return;
         }
 
@@ -888,38 +1066,17 @@ impl AppState {
             .min_by_key(|m| m.ts)
             .filter(|m| !m.msg_id.is_empty())
         {
-            self.history_cursor.insert(tt, oldest.msg_id.clone());
+            if catchup_progress.is_none() || !self.history_cursor.contains_key(&tt) {
+                self.history_cursor.insert(tt, oldest.msg_id.clone());
+            }
         }
 
         // Ingest every message (dedup happens per thread); track which
         // conversations received something.
         let mut touched: HashSet<String> = HashSet::new();
-        let mut page_by_thread: HashMap<String, Vec<StoredMessage>> = HashMap::new();
         for m in messages {
             touched.insert(m.thread_id.clone());
-            if self.db.is_some() {
-                page_by_thread
-                    .entry(m.thread_id.clone())
-                    .or_default()
-                    .push(StoredMessage::from_message(&m));
-            }
             self.ingest(m, false);
-        }
-
-        // Persist the page per conversation; idempotent transaction inserts.
-        for (_tid, rows) in page_by_thread {
-            if let Some(db) = &self.db {
-                let db = db.clone();
-                let tx = self.tx.clone();
-                let tt_code = db::thread_type_code(tt);
-                self.rt.spawn(async move {
-                    if let Err(e) = db.put_messages(rows, tt_code).await {
-                        let _ = tx.unbounded_send(UiEvent::Notice {
-                            text: format!("Cache write failed: {e}"),
-                        });
-                    }
-                });
-            }
         }
 
         // Per-conversation progress for the conversation we paged for.
@@ -934,6 +1091,34 @@ impl AppState {
         self.rebuild_sidebar();
         self.refresh_chat();
 
+        if let Some(progress) = catchup_progress {
+            match progress {
+                crate::sync::Progress::Continue => self.request_catchup(tt),
+                crate::sync::Progress::Complete => {
+                    if let Some(catchup) = self.catchups.remove(&tt) {
+                        self.sync_watermarks.insert(tt, catchup.newest_ts);
+                    }
+                    if let Some(selected) = self
+                        .selected
+                        .clone()
+                        .filter(|selected| !self.cache_loading.contains(selected))
+                    {
+                        self.request_history(&selected, false, ReqKind::Initial);
+                    }
+                    self.refresh_chat();
+                    self.finish_manual_sync_type(tt, true);
+                }
+                crate::sync::Progress::Paused => {
+                    self.apply_history_failed(tt);
+                    self.set_status(
+                        "Message catch-up paused at its page limit; use Retry to continue",
+                    );
+                }
+            }
+            self.update_sync_action();
+            return;
+        }
+
         // A scroll-up run may need more global pages before this conversation's
         // older messages appear; keep going until the quiet-page cap stops it.
         if let Some(sel) = self.selected.clone() {
@@ -946,11 +1131,24 @@ impl AppState {
                 self.request_history(&sel, true, ReqKind::Older);
             }
         }
+        self.update_sync_action();
     }
 
     fn apply_history_failed(&mut self, tt: ThreadType) {
         // Do not touch cursors or budgets: the request may simply be retried.
-        let requested_for = self.history.type_state(tt).inflight_for.clone();
+        let requested_for = self
+            .history
+            .type_state(tt)
+            .inflight_for
+            .clone()
+            .filter(|tid| self.threads.contains_key(tid))
+            .or_else(|| {
+                self.selected.clone().filter(|tid| {
+                    self.threads
+                        .get(tid)
+                        .is_some_and(|thread| thread.thread_type == tt)
+                })
+            });
         self.history.finish_failure(tt);
         if let Some(tid) = requested_for {
             if let Some(t) = self.threads.get_mut(&tid) {
@@ -958,6 +1156,8 @@ impl AppState {
             }
         }
         self.refresh_chat();
+        self.finish_manual_sync_type(tt, false);
+        self.update_sync_action();
     }
 
     /// Request the next global page for `tid`'s kind, if its per-conversation
@@ -972,6 +1172,15 @@ impl AppState {
             return;
         };
         let tt = t.thread_type;
+        if self.catchups.contains_key(&tt) {
+            if self.history.type_state(tt).inflight_for.is_none() {
+                if let Some(catchup) = self.catchups.get_mut(&tt) {
+                    catchup.pages = 0;
+                }
+                self.request_catchup(tt);
+            }
+            return;
+        }
         if self.history.decide(tid, tt, &t.history) == crate::history::Decision::Wait {
             return;
         }
@@ -980,19 +1189,7 @@ impl AppState {
         }
         self.history.begin(tt, tid, kind);
         let last_id = self.history_cursor.get(&tt).cloned();
-        let client = self.client.clone().expect("checked above");
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            match client.history(tt, last_id.as_deref()).await {
-                Ok(()) => {}
-                Err(e) => {
-                    let _ = tx.unbounded_send(UiEvent::Notice {
-                        text: format!("Could not load history: {e}"),
-                    });
-                    let _ = tx.unbounded_send(UiEvent::HistoryFailed { thread_type: tt });
-                }
-            }
-        });
+        self.send_history(tt, last_id);
     }
 
     // ================= scroll-up =================
@@ -1009,6 +1206,9 @@ impl AppState {
         let Some(sel) = self.selected.clone() else {
             return;
         };
+        if self.load_older_cache(&sel) {
+            return;
+        }
         // Not while the disk restore for this thread is still running.
         if self.cache_loading.contains(&sel) {
             return;
@@ -1021,9 +1221,6 @@ impl AppState {
     /// Cached conversations at startup: show them in the sidebar immediately.
     fn apply_cached_conversations(&mut self, convs: Vec<db::StoredConversation>) {
         for c in convs {
-            if c.last_ts <= 0 {
-                continue;
-            }
             let tt = db::thread_type_from_code(c.thread_type);
             let entry = self
                 .threads
@@ -1041,9 +1238,56 @@ impl AppState {
             );
         }
         self.rebuild_sidebar();
+        if let Some(login) = &self.login {
+            login
+                .offline
+                .set_sensitive(self.db.is_some() && !self.threads.is_empty());
+        }
         if let Some(sel) = self.selected.clone() {
             self.load_cached_thread(&sel);
         }
+    }
+
+    fn load_older_cache(&mut self, tid: &str) -> bool {
+        if self.cache_loading.contains(tid) {
+            return true;
+        }
+        if self.cache_exhausted.contains(tid) {
+            return false;
+        }
+        let Some(db) = self.db.clone() else {
+            return false;
+        };
+        let Some(before_id) = self
+            .threads
+            .get(tid)
+            .and_then(|thread| thread.messages.first())
+            .map(|message| message.msg_id.clone())
+        else {
+            return false;
+        };
+        self.cache_loading.insert(tid.to_string());
+        let (tx, tid) = (self.tx.clone(), tid.to_string());
+        self.rt.spawn(async move {
+            match db
+                .load_older_thread(&tid, &before_id, CACHE_RESTORE_LIMIT)
+                .await
+            {
+                Ok(messages) => {
+                    let _ = tx.unbounded_send(UiEvent::OlderCacheLoaded {
+                        thread_id: tid,
+                        messages,
+                    });
+                }
+                Err(reason) => {
+                    let _ = tx.unbounded_send(UiEvent::ThreadCacheFailed {
+                        thread_id: tid,
+                        reason,
+                    });
+                }
+            }
+        });
+        true
     }
 
     /// Restore one conversation's messages from disk (once).
@@ -1055,7 +1299,7 @@ impl AppState {
             let Some(t) = self.threads.get(tid) else {
                 return;
             };
-            if t.cache_loaded || !t.messages.is_empty() || self.cache_loading.contains(tid) {
+            if t.cache_loaded || self.cache_loading.contains(tid) {
                 return;
             }
         }
@@ -1072,8 +1316,9 @@ impl AppState {
                     });
                 }
                 Err(e) => {
-                    let _ = tx.unbounded_send(UiEvent::Notice {
-                        text: format!("Cache read failed: {e}"),
+                    let _ = tx.unbounded_send(UiEvent::ThreadCacheFailed {
+                        thread_id: tid_owned,
+                        reason: e.to_string(),
                     });
                 }
             }
@@ -1114,31 +1359,46 @@ impl AppState {
         }
         if self.selected.as_deref() == Some(tid) {
             self.refresh_chat();
+            self.request_history(tid, false, ReqKind::Initial);
         }
     }
 
-    fn apply_undo(&mut self, tid: &str, msg_id: Option<String>) {
-        if let Some(msg_id) = msg_id {
-            let removed = self
-                .threads
-                .get_mut(tid)
-                .map(|t| t.remove(&msg_id))
-                .unwrap_or(false);
-            if removed {
-                if let Some(db) = self.db.clone() {
-                    let tx = self.tx.clone();
-                    let msg_id = msg_id.clone();
-                    self.rt.spawn(async move {
-                        if let Err(e) = db.delete_message(&msg_id).await {
-                            let _ = tx.unbounded_send(UiEvent::Notice {
-                                text: format!("Cache delete failed: {e}"),
-                            });
-                        }
-                    });
-                }
+    fn apply_undo(&mut self, tid: &str, msg_id: Option<String>, cli_msg_id: Option<String>) {
+        let recall = db::Recall {
+            thread_id: tid.to_string(),
+            msg_id: msg_id.unwrap_or_default(),
+            cli_msg_id: cli_msg_id.unwrap_or_default(),
+        };
+        if recall.msg_id.is_empty() && recall.cli_msg_id.is_empty() {
+            return;
+        }
+        if let Some(thread) = self.threads.get_mut(tid) {
+            let ids: Vec<_> = thread
+                .messages
+                .iter()
+                .filter(|message| {
+                    (!recall.msg_id.is_empty() && message.msg_id == recall.msg_id)
+                        || (!recall.cli_msg_id.is_empty()
+                            && message.cli_msg_id == recall.cli_msg_id)
+                })
+                .map(|message| message.msg_id.clone())
+                .collect();
+            for id in ids {
+                thread.remove(&id);
             }
         }
-        self.update_conv_row(tid);
+        self.recalls.push(recall.clone());
+        if let Some(db) = self.db.clone() {
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                if let Err(error) = db.recall(recall).await {
+                    let _ = tx.unbounded_send(UiEvent::Notice {
+                        text: format!("Could not save recall: {error}"),
+                    });
+                }
+            });
+        }
+        self.rebuild_sidebar();
         if self.selected.as_deref() == Some(tid) {
             self.refresh_chat();
         }
@@ -1210,7 +1470,7 @@ impl AppState {
         suppress.store(true, Ordering::Relaxed);
         MainUi::clear_rows(&list);
         for conv in &convs {
-            let row = conv_row(conv);
+            let row = conv_row(conv, &self.avatars);
             row.set_widget_name(&conv.thread_id);
             list.append(&row);
             if selected.as_deref() == Some(conv.thread_id.as_str()) {
@@ -1247,7 +1507,9 @@ impl AppState {
         self.selected = Some(tid.to_string());
         self.chat_selected = None; // force a full render for the new conversation
         self.load_cached_thread(tid);
-        self.request_history(tid, false, ReqKind::Initial);
+        if !self.cache_loading.contains(tid) {
+            self.request_history(tid, false, ReqKind::Initial);
+        }
         self.rebuild_sidebar(); // moves the selection styling
         self.refresh_chat();
         // In collapsed (narrow) mode the sidebar hides behind the content page:
@@ -1272,7 +1534,20 @@ impl AppState {
         if let Some(t) = self.threads.get_mut(&tid) {
             t.history.reset_retries();
         }
-        self.request_history(&tid, true, ReqKind::Initial);
+        self.load_cached_thread(&tid);
+        if let Some(tt) = self
+            .threads
+            .get(&tid)
+            .map(|thread| thread.thread_type)
+            .filter(|tt| self.catchups.contains_key(tt))
+        {
+            if let Some(catchup) = self.catchups.get_mut(&tt) {
+                catchup.pages = 0;
+            }
+            self.request_catchup(tt);
+        } else {
+            self.request_history(&tid, true, ReqKind::Initial);
+        }
         self.refresh_chat();
     }
 
@@ -1329,19 +1604,15 @@ impl AppState {
         header_title.set_title(&chat_name);
         header_title.set_subtitle(subtitle);
         header_avatar.set_text(Some(&chat_name));
+        avatars::AvatarStore::bind(&self.avatars, &header_avatar, &selected);
 
         // Always show the chat area when a conversation is selected
         show_page(&stack, "chat");
 
         if t.messages.is_empty() {
-            // A spinner is only honest while something may still arrive: a
-            // disk restore running, a page in flight, or an initial page that
-            // has not been fetched yet. Once paging is done (exhausted, out
-            // of budget or stopped after failures) the thread really is empty.
+            // Only show a spinner for an actual cache read or API request.
+            // Failed or paused synchronization needs a visible Retry state.
             let type_state = self.history.type_state(ttype);
-            let initial_page_pending = self.history.decide(&selected, ttype, &t.history)
-                == crate::history::Decision::Request
-                && t.history.pages == 0;
             self.chat_selected = None;
             self.chat_rendered.clear();
             self.chat_sig = 0;
@@ -1359,8 +1630,6 @@ impl AppState {
                 } else {
                     ChatStatus::WaitingForRealtime
                 }
-            } else if initial_page_pending {
-                ChatStatus::SyncingInitial
             } else if t.history.failures > 0 {
                 ChatStatus::HistoryFailed {
                     is_initial: t.history.pages == 0,
@@ -1441,6 +1710,7 @@ impl AppState {
         let ctx = RowCtx {
             thread_id: &selected,
             thread_type: ttype,
+            avatars: self.avatars.clone(),
             client: client.clone(),
             rt: self.rt.clone(),
             tx: self.tx.clone(),
@@ -1575,7 +1845,11 @@ impl AppState {
 
         // Sorted position after the update; rebuild when the row moved.
         let mut ordered: Vec<&Conversation> = self.convs.iter().collect();
-        ordered.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then(a.name.cmp(&b.name)));
+        ordered.sort_by(|a, b| {
+            b.last_ts
+                .cmp(&a.last_ts)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         if ordered.iter().position(|c| c.thread_id == tid) != Some(pos) {
             self.rebuild_sidebar();
             return;
@@ -1589,7 +1863,7 @@ impl AppState {
             };
             if row.widget_name() == tid {
                 if let Some(conv) = self.convs.iter().find(|c| c.thread_id == tid) {
-                    let child = conv_row_content(conv);
+                    let child = conv_row_content(conv, &self.avatars);
                     row.set_child(Some(&child));
                 }
                 break;
@@ -1598,34 +1872,80 @@ impl AppState {
     }
 }
 
-fn on_ready(me: &Rc<RefCell<AppState>>, client: Client, uid: String) {
+fn restore_contact_snapshot(state: &mut AppState) {
+    if let Some(snapshot) = state
+        .cached_contacts
+        .as_ref()
+        .filter(|snapshot| snapshot.own_uid == state.own_uid)
     {
-        let mut s = me.borrow_mut();
-        if let Some(l) = s.login.take() {
-            l.window.destroy();
+        state.friends.extend(snapshot.friends.clone());
+        state.groups.extend(snapshot.groups.clone());
+        avatars::AvatarStore::update(&state.avatars, snapshot.avatars.clone());
+    }
+}
+
+fn set_online_controls(main: &MainUi, online: bool) {
+    main.entry.set_sensitive(online);
+    main.send.set_sensitive(online);
+    main.attachment_btn.set_sensitive(online);
+    main.sticker_btn.set_sensitive(online);
+    main.new_chat_btn.set_sensitive(online);
+    main.info_btn.set_sensitive(online);
+}
+
+fn open_offline(me: &Rc<RefCell<AppState>>) {
+    {
+        let mut state = me.borrow_mut();
+        if state.main.is_some() {
+            return;
         }
-        s.client = Some(client);
-        s.own_uid = uid;
-        let app = s.app.clone();
-        s.main = Some(MainUi::new(&app));
+        if state.db.is_none() || state.threads.is_empty() {
+            if let Some(login) = &state.login {
+                login.set_error("No saved conversations are available yet".into());
+            }
+            return;
+        }
+        state.own_uid = state
+            .cached_contacts
+            .as_ref()
+            .map(|snapshot| snapshot.own_uid.clone())
+            .unwrap_or_default();
+        avatars::AvatarStore::set_online(&state.avatars, false);
+        restore_contact_snapshot(&mut state);
+        let app = state.app.clone();
+        state.main = Some(MainUi::new(&app));
+        if let Some(login) = state.login.take() {
+            login.window.destroy();
+        }
+        set_online_controls(state.main.as_ref().unwrap(), false);
+        state.set_status("Offline — browsing saved messages");
+        state.rebuild_sidebar();
     }
     wire_main_actions(me);
+}
 
-    // Cached conversations show up without waiting for the network.
-    if let Some(db) = me.borrow().db.clone() {
-        let tx = me.borrow().tx.clone();
-        me.borrow().rt.spawn(async move {
-            match db.load_conversations().await {
-                Ok(convs) => {
-                    let _ = tx.unbounded_send(UiEvent::CacheConversations { convs });
-                }
-                Err(e) => {
-                    let _ = tx.unbounded_send(UiEvent::Notice {
-                        text: format!("Cache read failed: {e}"),
-                    });
-                }
-            }
-        });
+fn on_ready(me: &Rc<RefCell<AppState>>, client: Client, uid: String) {
+    let created_main;
+    {
+        let mut state = me.borrow_mut();
+        state.client = Some(client);
+        avatars::AvatarStore::set_online(&state.avatars, true);
+        state.own_uid = uid;
+        restore_contact_snapshot(&mut state);
+        created_main = state.main.is_none();
+        if created_main {
+            let app = state.app.clone();
+            state.main = Some(MainUi::new(&app));
+        }
+        if let Some(login) = state.login.take() {
+            login.window.destroy();
+        }
+        set_online_controls(state.main.as_ref().unwrap(), true);
+        state.rebuild_sidebar();
+        state.refresh_chat();
+    }
+    if created_main {
+        wire_main_actions(me);
     }
 }
 
@@ -1975,16 +2295,181 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    #[test]
+    fn offline_restart_restores_messages_and_failed_sync_preserves_history() {
+        use gtk4::prelude::*;
+        super::test_support::run_gtk_test(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let path =
+                std::env::temp_dir().join(format!("zalogtk-ui-offline-{}.db", std::process::id()));
+            let db = crate::db::Db::open(&path).unwrap();
+            let raw = serde_json::json!({"uidFrom": "42", "idTo": "me", "msgId": "offline-msg", "cliMsgId": "offline-cli", "ts": 123,
+                "msgType": "webchat", "content": "saved while online"});
+            let message =
+                zca_rust::ZaloMessage::from_json(&raw, zca_rust::ThreadType::User, "me").unwrap();
+            rt.block_on(db.put_history(
+                vec![crate::db::StoredMessage::from_message(&message)],
+                0,
+                Some("offline-msg".into()),
+                true,
+                Some(123),
+            ))
+            .unwrap();
+            let reopened = crate::db::Db::open(&path).unwrap();
+            let convs = rt.block_on(reopened.load_conversations()).unwrap();
+            let app = gtk4::Application::new(
+                Some("io.github.zalogtk.tests.offline"),
+                gtk4::gio::ApplicationFlags::NON_UNIQUE,
+            );
+            app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+            let (tx, mut rx) = futures_channel::mpsc::unbounded();
+            let (shutdown, _) = tokio::sync::watch::channel(false);
+            let state = Rc::new(std::cell::RefCell::new(super::AppState::new(
+                app,
+                tx,
+                rt.handle().clone(),
+                Some(reopened.clone()),
+                shutdown,
+            )));
+            super::AppState::handle(
+                &state,
+                crate::event::UiEvent::CachedContacts(crate::contacts::Snapshot {
+                    own_uid: "me".into(),
+                    friends: std::collections::HashMap::from([("42".into(), "Alice".into())]),
+                    ..Default::default()
+                }),
+            );
+            super::AppState::handle(&state, crate::event::UiEvent::CacheConversations { convs });
+            super::AppState::handle(&state, crate::event::UiEvent::OpenOffline);
+            state.borrow_mut().select_thread("42");
+            super::test_support::pump_until(|| {
+                while let Ok(event) = rx.try_recv() {
+                    super::AppState::handle(&state, event);
+                }
+                state.borrow().threads.get("42").unwrap().cache_loaded
+            });
+            {
+                let st = state.borrow();
+                assert!(st.client.is_none());
+                assert!(!st.main.as_ref().unwrap().entry.is_sensitive());
+                assert_eq!(st.friends.get("42").map(String::as_str), Some("Alice"));
+                assert_eq!(
+                    st.threads["42"].messages[0].text(),
+                    Some("saved while online")
+                );
+            }
+            super::AppState::handle(
+                &state,
+                crate::event::UiEvent::HistoryFailed {
+                    thread_type: zca_rust::ThreadType::User,
+                },
+            );
+            assert_eq!(
+                rt.block_on(reopened.load_thread("42", 20)).unwrap().len(),
+                1
+            );
+            {
+                let mut st = state.borrow_mut();
+                st.threads.get_mut("42").unwrap().messages.clear();
+                st.threads.get_mut("42").unwrap().history.failures = 0;
+                st.history.begin(
+                    zca_rust::ThreadType::User,
+                    "__sync__",
+                    crate::history::ReqKind::Initial,
+                );
+                st.history_requests.insert(zca_rust::ThreadType::User, 1);
+            }
+            super::AppState::handle(
+                &state,
+                crate::event::UiEvent::HistoryTimeout {
+                    generation: 0,
+                    request_id: 0,
+                    thread_type: zca_rust::ThreadType::User,
+                },
+            );
+            assert!(
+                state.borrow().history.user.inflight_for.is_some(),
+                "stale timeout cannot cancel the current request"
+            );
+            super::AppState::handle(
+                &state,
+                crate::event::UiEvent::HistoryTimeout {
+                    generation: 0,
+                    request_id: 1,
+                    thread_type: zca_rust::ThreadType::User,
+                },
+            );
+            assert!(state.borrow().history.user.inflight_for.is_none());
+            assert_eq!(state.borrow().threads["42"].history.failures, 1);
+            assert_eq!(
+                state
+                    .borrow()
+                    .main
+                    .as_ref()
+                    .unwrap()
+                    .chat_status
+                    .stack
+                    .visible_child_name()
+                    .as_deref(),
+                Some("page")
+            );
+            state.borrow().main.as_ref().unwrap().window.destroy();
+            let _ = std::fs::remove_file(path);
+        });
+    }
+
+    #[test]
+    fn contacts_event_populates_sidebar_search_and_survives_failed_refresh() {
+        super::test_support::run_gtk_test(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (tx, _rx) = futures_channel::mpsc::unbounded();
+            let (shutdown, _) = tokio::sync::watch::channel(false);
+            let state = Rc::new(std::cell::RefCell::new(super::AppState::new(
+                gtk4::Application::new(None::<&str>, gtk4::gio::ApplicationFlags::NON_UNIQUE),
+                tx,
+                rt.handle().clone(),
+                None,
+                shutdown,
+            )));
+            super::AppState::handle(
+                &state,
+                crate::event::UiEvent::Contacts {
+                    friends: vec![("42".into(), "Alice".into()), ("43".into(), "43".into())],
+                    groups: Vec::new(),
+                    avatars: Vec::new(),
+                },
+            );
+            super::AppState::handle(
+                &state,
+                crate::event::UiEvent::Notice {
+                    text: "Could not load friends: test failure".into(),
+                },
+            );
+            let st = state.borrow();
+            assert_eq!(st.friends.len(), 2);
+            let results = super::Sidebar::build(
+                &st.friends,
+                &st.groups,
+                &st.threads,
+                &st.cached_meta,
+                "alice",
+            );
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].thread_id, "42");
+        });
+    }
+
     /// The application stylesheet must parse without a single GTK CSS parser
     /// warning. Skipped when no display is available (CI without X/Wayland).
     #[test]
     fn stylesheet_parses_without_errors() {
-        let _guard = crate::ui::GTK_TEST_LOCK.lock().unwrap();
-        if !crate::ui::clipboard::gtk_available() {
-            eprintln!("skipping CSS parse test: no display");
-            return;
-        }
-        let errors = gtk4::test_synced(|| {
+        super::test_support::run_gtk_test(|| {
             let _ = libadwaita::init();
             let provider = gtk4::CssProvider::new();
             let count = Rc::new(Cell::new(0u32));
@@ -1993,8 +2478,7 @@ mod tests {
                 count_cb.set(count_cb.get() + 1);
             });
             provider.load_from_string(include_str!("../../data/ui.css"));
-            count.get()
+            assert_eq!(count.get(), 0, "ui.css produced GTK CSS parser warnings");
         });
-        assert_eq!(errors, 0, "ui.css produced GTK CSS parser warnings");
     }
 }

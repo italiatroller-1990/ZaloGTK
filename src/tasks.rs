@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use zca_rust::{Client, Credentials, Event, ListenOptions, QrEvent, ReconnectPolicy, ThreadType};
+use zca_rust::{Client, Credentials, Event, ListenOptions, QrEvent, ReconnectPolicy};
 
 use crate::event::UiEvent;
 use crate::sessions;
@@ -178,8 +178,17 @@ pub async fn start_session(
         uid: client.uid().to_string(),
     });
 
-    tokio::spawn(listener_supervisor(client.clone(), tx.clone(), shutdown));
-    tokio::spawn(contacts_task(client.clone(), tx));
+    let contacts_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    tokio::spawn(listener_supervisor(
+        client.clone(),
+        tx.clone(),
+        shutdown,
+        contacts_busy.clone(),
+    ));
+    tokio::spawn(async move {
+        contacts_task(client, tx).await;
+        contacts_busy.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 /// Owns the realtime listener for the whole session. One listener at a time:
@@ -190,9 +199,8 @@ async fn listener_supervisor(
     client: Client,
     tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    contacts_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let mut requested_initial_history = false;
-
     loop {
         if *shutdown.borrow() {
             return;
@@ -224,20 +232,13 @@ async fn listener_supervisor(
 
             let msg = match event {
                 Event::Connected => {
-                    // History arrives on the listener, so it needs a live
-                    // connection first; the UI does its own paging from here.
-                    if !requested_initial_history {
-                        requested_initial_history = true;
-                        if client.history(ThreadType::User, None).await.is_err() {
-                            let _ = tx.unbounded_send(UiEvent::HistoryFailed {
-                                thread_type: ThreadType::User,
-                            });
-                        }
-                        if client.history(ThreadType::Group, None).await.is_err() {
-                            let _ = tx.unbounded_send(UiEvent::HistoryFailed {
-                                thread_type: ThreadType::Group,
-                            });
-                        }
+                    if !contacts_busy.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let (client, tx, busy) =
+                            (client.clone(), tx.clone(), contacts_busy.clone());
+                        tokio::spawn(async move {
+                            contacts_task(client, tx).await;
+                            busy.store(false, std::sync::atomic::Ordering::Relaxed);
+                        });
                     }
                     UiEvent::Connected
                 }
@@ -252,6 +253,7 @@ async fn listener_supervisor(
                 Event::Undo(u) => UiEvent::Undo {
                     thread_id: u.thread_id,
                     msg_id: u.msg_id,
+                    cli_msg_id: u.cli_msg_id,
                 },
                 Event::Delivered(d) => UiEvent::Delivered {
                     thread_id: d.thread_id,
@@ -271,9 +273,7 @@ async fn listener_supervisor(
                         other => Some(other.code().to_string()),
                     },
                 },
-                Event::Disconnected { reason } => UiEvent::Notice {
-                    text: format!("Disconnected: {reason}"),
-                },
+                Event::Disconnected { reason } => UiEvent::Disconnected { reason },
                 Event::Reconnecting { attempt, .. } => UiEvent::Reconnecting { attempt },
                 Event::Stopped { reason } => {
                     let _ = tx.unbounded_send(UiEvent::ListenerStopped { reason });
@@ -301,39 +301,153 @@ async fn cooldown(shutdown: &mut tokio::sync::watch::Receiver<bool>) -> bool {
     }
 }
 
+fn contact_names(friends: Vec<zca_rust::Friend>) -> Vec<(String, String)> {
+    friends
+        .into_iter()
+        .map(|friend| {
+            let name = friend
+                .name()
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| friend.uid.clone());
+            (friend.uid, name)
+        })
+        .collect()
+}
+
 async fn contacts_task(client: Client, tx: futures_channel::mpsc::UnboundedSender<UiEvent>) {
-    let friends = match client.friends().await {
-        Ok(f) => f
-            .into_iter()
-            .filter_map(|fr| {
-                let name = fr.name()?.to_string();
-                Some((fr.uid, name))
-            })
-            .collect::<Vec<_>>(),
-        Err(e) => {
-            let _ = tx.unbounded_send(UiEvent::Notice {
-                text: format!("Could not load friends: {e}"),
-            });
-            Vec::new()
-        }
-    };
-
-    let groups = match client.group_ids().await {
-        Ok(ids) => client
-            .group_names(&ids)
+    let path = crate::store::data_dir().join("contacts.json");
+    let read_path = path.clone();
+    let mut snapshot =
+        tokio::task::spawn_blocking(move || crate::contacts::Snapshot::load(&read_path))
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<Vec<_>>(),
-        Err(e) => {
-            let _ = tx.unbounded_send(UiEvent::Notice {
-                text: format!("Could not load groups: {e}"),
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .filter(|snapshot| snapshot.own_uid == client.uid())
+            .unwrap_or_else(|| crate::contacts::Snapshot {
+                own_uid: client.uid().to_string(),
+                ..Default::default()
             });
-            Vec::new()
+    let friends = tokio::time::timeout(Duration::from_secs(30), client.friends())
+        .await
+        .map_err(|_| "friends request timed out".to_string())
+        .and_then(|result| result.map_err(|error| error.to_string()));
+    match friends {
+        Ok(friends) => {
+            let avatars: Vec<_> = friends
+                .iter()
+                .map(|friend| {
+                    (
+                        friend.uid.clone(),
+                        Some(friend.avatar.clone()).filter(|url| !url.trim().is_empty()),
+                    )
+                })
+                .collect();
+            let friends = contact_names(friends);
+            snapshot.friends.extend(friends.iter().cloned());
+            snapshot.avatars.extend(avatars.iter().cloned());
+            save_contacts(&snapshot, &path, &tx).await;
+            let _ = tx.unbounded_send(UiEvent::Contacts {
+                friends,
+                groups: Vec::new(),
+                avatars,
+            });
         }
-    };
+        Err(error) => {
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not load friends: {error}"),
+            });
+        }
+    }
+    let groups = tokio::time::timeout(Duration::from_secs(30), async {
+        let ids = client.group_ids().await?;
+        client.group_names(&ids).await
+    })
+    .await
+    .map_err(|_| "groups request timed out".to_string())
+    .and_then(|result| result.map_err(|error| error.to_string()));
+    match groups {
+        Ok(groups) => {
+            snapshot.groups.extend(groups.clone());
+            save_contacts(&snapshot, &path, &tx).await;
+            let _ = tx.unbounded_send(UiEvent::Contacts {
+                friends: Vec::new(),
+                groups: groups.into_iter().collect(),
+                avatars: Vec::new(),
+            });
+        }
+        Err(error) => {
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not load groups: {error}"),
+            });
+        }
+    }
+}
 
-    let _ = tx.unbounded_send(UiEvent::Contacts { friends, groups });
+async fn save_contacts(
+    snapshot: &crate::contacts::Snapshot,
+    path: &std::path::Path,
+    tx: &futures_channel::mpsc::UnboundedSender<UiEvent>,
+) {
+    let (snapshot, path) = (snapshot.clone(), path.to_path_buf());
+    let result = tokio::task::spawn_blocking(move || snapshot.save(&path)).await;
+    if let Err(error) = result.map_err(|e| e.to_string()).and_then(|result| result) {
+        let _ = tx.unbounded_send(UiEvent::Notice {
+            text: format!("Could not save contact metadata: {error}"),
+        });
+    }
+}
+
+/// Open and restore the local cache without blocking the GTK main thread.
+pub async fn initialize_cache(tx: futures_channel::mpsc::UnboundedSender<UiEvent>) {
+    let metadata_path = crate::store::data_dir().join("contacts.json");
+    match tokio::task::spawn_blocking(move || crate::contacts::Snapshot::load(&metadata_path)).await
+    {
+        Ok(Ok(Some(snapshot))) => {
+            let _ = tx.unbounded_send(UiEvent::CachedContacts(snapshot));
+        }
+        Ok(Ok(None)) => {}
+        result => {
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Could not restore contacts: {result:?}"),
+            });
+        }
+    }
+    match tokio::task::spawn_blocking(|| crate::db::Db::open(&crate::store::db_path())).await {
+        Ok(Ok(db)) => {
+            let _ = tx.unbounded_send(UiEvent::CacheOpened(db.clone()));
+            let restored = async {
+                Ok::<_, String>((
+                    db.load_sync_state().await?,
+                    db.load_recalls().await?,
+                    db.load_conversations().await?,
+                ))
+            }
+            .await;
+            match restored {
+                Ok((states, recalls, convs)) => {
+                    let _ = tx.unbounded_send(UiEvent::CacheSyncState { states, recalls });
+                    let _ = tx.unbounded_send(UiEvent::CacheConversations { convs });
+                }
+                Err(error) => {
+                    let _ = tx.unbounded_send(UiEvent::Notice {
+                        text: format!("Could not restore message cache: {error}"),
+                    });
+                }
+            }
+        }
+        Ok(Err(error)) => {
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Message cache disabled: {error}"),
+            });
+        }
+        Err(error) => {
+            let _ = tx.unbounded_send(UiEvent::Notice {
+                text: format!("Message cache task failed: {error}"),
+            });
+        }
+    }
 }
 
 /// Look up a user by phone number for the New Chat dialog.
@@ -595,6 +709,34 @@ pub async fn save_attachment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_mapping_preserves_missing_and_blank_names() {
+        let friends = vec![
+            zca_rust::Friend {
+                uid: "1".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            zca_rust::Friend {
+                uid: "2".into(),
+                ..Default::default()
+            },
+            zca_rust::Friend {
+                uid: "3".into(),
+                display_name: "  ".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            contact_names(friends),
+            vec![
+                ("1".into(), "Alice".into()),
+                ("2".into(), "2".into()),
+                ("3".into(), "3".into())
+            ]
+        );
+    }
 
     /// The reconnect policy must be bounded and exponential: a retry budget
     /// that gives up, doubles its delay and never waits beyond the cap

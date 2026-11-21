@@ -90,10 +90,12 @@ pub fn show_shortcuts(parent: Option<&impl IsA<gtk4::Widget>>) {
     dialog.present(parent);
 }
 
-/// The primary menu model for the main window's menu button (About,
-/// Preferences, Shortcuts, Quit).
+/// The primary menu shared by both main-window menu buttons.
 pub fn app_menu_model() -> gio::MenuModel {
     let menu = gio::Menu::new();
+    let messages = gio::Menu::new();
+    messages.append(Some("Sync messages"), Some("app.sync-messages"));
+    menu.append_section(Some("Messages"), &messages);
     let section = gio::Menu::new();
     section.append(Some("About ZaloGTK"), Some("app.about"));
     section.append(Some("Preferences"), Some("app.preferences"));

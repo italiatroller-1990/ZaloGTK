@@ -20,17 +20,6 @@ pub struct UploadPlan {
     pub size: u64,
 }
 
-impl UploadPlan {
-    /// A short human label for progress feedback ("photo", "GIF", "file").
-    pub fn kind_label(&self) -> &'static str {
-        match self.kind {
-            UploadKind::Image => "photo",
-            UploadKind::Gif => "GIF",
-            _ => "file",
-        }
-    }
-}
-
 /// Classify a picked file and check it against Zalo's share limits *before*
 /// anything is uploaded. `limits` is `None` when the login settings carry no
 /// `sharefile` block; then only the local checks run (zca-rs would refuse the

@@ -1,12 +1,6 @@
-use std::collections::HashMap;
-
 use gtk4::prelude::*;
 use gtk4::{Align, Box, Button, Label, Orientation, Stack};
 use libadwaita as adw;
-
-use crate::history::ReqKind;
-use crate::model::Thread;
-use zca_rust::ThreadType;
 
 /// The visible synchronization status of a single conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,96 +34,6 @@ impl ChatStatus {
             ChatStatus::HistoryFailed { is_initial: false } => "Failed to load older messages",
         }
     }
-
-    /// Whether to show a retry button.
-    pub fn show_retry(&self) -> bool {
-        matches!(self, ChatStatus::HistoryFailed { .. })
-    }
-}
-
-/// Derives the status for a conversation from pure state (no GTK).
-pub fn derive_status(
-    selected: Option<&str>,
-    threads: &HashMap<String, Thread>,
-    cache_loading: &HashMap<String, bool>,
-    type_state: &HashMap<ThreadType, TypeState>,
-) -> ChatStatus {
-    let Some(tid) = selected else {
-        return ChatStatus::NoMessages;
-    };
-    let Some(t) = threads.get(tid) else {
-        return ChatStatus::NoMessages;
-    };
-    let tt = t.thread_type;
-
-    // 1. Cache restore still running?
-    if cache_loading.get(tid).copied().unwrap_or(false) {
-        return ChatStatus::LoadingCache;
-    }
-
-    // 2. In-flight history page for this thread type?
-    if let Some(ts) = type_state.get(&tt) {
-        if ts.inflight_for.as_deref() == Some(tid) {
-            return match ts.inflight_kind {
-                Some(ReqKind::Initial) => ChatStatus::SyncingInitial,
-                Some(ReqKind::Older) => ChatStatus::SyncingOlder,
-                None => ChatStatus::SyncingInitial,
-            };
-        }
-    }
-
-    // 3. Thread has no messages. What is the history state for this conversation?
-    if t.messages.is_empty() {
-        let can_continue_auto = type_state
-            .get(&tt)
-            .map(|ts| {
-                ts.pages < ts.max_type_pages
-                    && !ts.exhausted
-                    && t.history.quiet_pages < ts.max_quiet_pages
-                    && t.history.failures < ts.max_failures
-            })
-            .unwrap_or(false);
-
-        if can_continue_auto {
-            // A global request could still be sent (maybe for another conversation);
-            // listener is alive → "Waiting for messages…" until we know otherwise.
-            return ChatStatus::WaitingForRealtime;
-        }
-
-        // Automatic paging has stopped (exhausted, budget, quiet, or failures).
-        // If we had failures, surface the error with retry.
-        if t.history.failures > 0 {
-            return ChatStatus::HistoryFailed {
-                is_initial: t.history.pages == 0,
-            };
-        }
-
-        return ChatStatus::NoMessages;
-    }
-
-    // 4. Thread has messages. If a scroll-up request is running for *this*
-    // conversation, show the older-messages status.
-    if let Some(ts) = type_state.get(&tt) {
-        if ts.inflight_for.as_deref() == Some(tid)
-            && matches!(ts.inflight_kind, Some(ReqKind::Older))
-        {
-            return ChatStatus::SyncingOlder;
-        }
-    }
-
-    ChatStatus::NoMessages
-}
-
-/// Per-thread-type state needed for the status decision (subset of TypeHistory).
-#[derive(Debug, Clone)]
-pub struct TypeState {
-    pub pages: u32,
-    pub exhausted: bool,
-    pub inflight_for: Option<String>,
-    pub inflight_kind: Option<ReqKind>,
-    pub max_type_pages: u32,
-    pub max_quiet_pages: u32,
-    pub max_failures: u32,
 }
 
 /// GTK widget that renders the chat status and handles the retry action:
@@ -178,10 +82,6 @@ impl ChatStatusWidget {
             status_page,
             retry,
         }
-    }
-
-    pub fn widget(&self) -> &Stack {
-        &self.stack
     }
 
     pub fn connect_retry<F>(&self, f: F)
@@ -246,14 +146,5 @@ mod tests {
             "Waiting for messages…"
         );
         assert_eq!(ChatStatus::NoMessages.text(), "No messages yet");
-    }
-
-    #[test]
-    fn test_show_retry() {
-        assert!(!ChatStatus::LoadingCache.show_retry());
-        assert!(!ChatStatus::SyncingInitial.show_retry());
-        assert!(!ChatStatus::NoMessages.show_retry());
-        assert!(ChatStatus::HistoryFailed { is_initial: true }.show_retry());
-        assert!(ChatStatus::HistoryFailed { is_initial: false }.show_retry());
     }
 }

@@ -1,15 +1,21 @@
 //! ZaloGTK — an unofficial GTK4/libadwaita client for Zalo, built on zca-rs.
 
+mod avatars;
+#[cfg(test)]
 mod compose;
+mod contacts;
 mod db;
 mod event;
+#[cfg(test)]
 mod groups;
 mod history;
 mod model;
 mod pending;
 mod sessions;
+#[cfg(test)]
 mod stickers;
 mod store;
+mod sync;
 mod tasks;
 mod ui;
 
@@ -21,7 +27,6 @@ use gtk4::{gio, glib};
 use libadwaita as adw;
 
 use event::UiEvent;
-use store::db_path;
 
 const APP_ID: &str = "io.github.zalogtk";
 
@@ -42,6 +47,10 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
 
     app.connect_activate(move |app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
         ui::load_css();
         setup_app_actions(app);
 
@@ -49,28 +58,16 @@ fn main() -> glib::ExitCode {
         // so an unbounded futures channel polled on the default main context.
         let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
 
-        // The local SQLite message cache; opening it can fail (permissions,
-        // corrupt file) and then the app simply runs without a cache.
-        let (db, db_error) = match db::Db::open(&db_path()) {
-            Ok(db) => (Some(db), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-
         // Background tasks stop when the application does.
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let state = Rc::new(RefCell::new(ui::AppState::new(
             app.clone().upcast(),
             tx.clone(),
             runtime_handle.clone(),
-            db,
+            None,
             shutdown_tx,
         )));
-        if let Some(err) = db_error {
-            let _ = tx.unbounded_send(UiEvent::Notice {
-                text: format!("Message cache disabled: {err}"),
-            });
-        }
-
+        ui::AppState::install_sync_action(&state);
         // The login window shows up right away and the tokio task fills it
         // in as login events arrive (keyring lookup, QR, signing in). A
         // window must exist before the first event, or the run loop quits
@@ -80,6 +77,7 @@ fn main() -> glib::ExitCode {
         let tx_login = tx;
         let handle = runtime_handle.clone();
         handle.spawn(async move {
+            tasks::initialize_cache(tx_login.clone()).await;
             tasks::login(tx_login, shutdown_rx).await;
         });
 

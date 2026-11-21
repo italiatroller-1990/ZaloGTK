@@ -9,12 +9,12 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use zca_rust::{ThreadType, ZaloMessage};
 
 /// Current schema version (`PRAGMA user_version`). Bump and add a migration
 /// step in [`migrate`] whenever the schema changes.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// A message as stored on disk (and handed back on restore).
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +40,27 @@ pub struct StoredMessage {
 
 impl StoredMessage {
     pub fn from_message(m: &ZaloMessage) -> Self {
+        let mut raw = if m.raw.is_object() {
+            m.raw.clone()
+        } else {
+            serde_json::json!({})
+        };
+        // Local send acknowledgements are not complete listener frames. Store
+        // the displayed text and stable metadata so they restore before an echo.
+        raw["msgId"] = serde_json::json!(m.msg_id);
+        raw["cliMsgId"] = serde_json::json!(m.cli_msg_id);
+        raw["uidFrom"] = serde_json::json!(m.uid_from);
+        raw["idTo"] = serde_json::json!(m.id_to);
+        raw["ts"] = serde_json::json!(m.ts);
+        raw["msgType"] = serde_json::json!(m.msg_type);
+        raw["dName"] = serde_json::json!(m.d_name);
+        if let zca_rust::Content::Text(text) = &m.content {
+            raw["content"] = serde_json::json!(text);
+        }
+        if let Some(quote) = &m.quote {
+            raw["quote"] = serde_json::json!({ "ownerId": quote.owner_id, "fromD": quote.from_name,
+                "msg": quote.text, "globalMsgId": quote.msg_id, "cliMsgId": quote.cli_msg_id });
+        }
         Self {
             msg_id: m.msg_id.clone(),
             cli_msg_id: m.cli_msg_id.clone(),
@@ -48,7 +69,7 @@ impl StoredMessage {
             ts: m.ts,
             is_self: m.is_self,
             msg_type: m.msg_type.clone(),
-            raw: m.raw.to_string(),
+            raw: raw.to_string(),
             thread_type: thread_type_code(m.thread_type),
             receipt: 0,
             reactions: "[]".into(),
@@ -60,7 +81,13 @@ impl StoredMessage {
     pub fn into_message(self, own_uid: &str) -> Option<ZaloMessage> {
         let tt = thread_type_from_code(self.thread_type);
         let raw: serde_json::Value = serde_json::from_str(&self.raw).ok()?;
-        ZaloMessage::from_json(&raw, tt, own_uid)
+        let mut message = ZaloMessage::from_json(&raw, tt, own_uid)?;
+        // Stored identity and direction remain valid without a logged-in session.
+        message.thread_id = self.thread_id;
+        message.uid_from = self.sender_id;
+        message.is_self = self.is_self;
+        message.ts = self.ts;
+        Some(message)
     }
 }
 
@@ -72,6 +99,20 @@ pub struct StoredConversation {
     pub last_ts: i64,
     /// Everything up to this time was read.
     pub last_read_ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncState {
+    pub thread_type: u8,
+    pub older_cursor: Option<String>,
+    pub newest_ts: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Recall {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub cli_msg_id: String,
 }
 
 pub fn thread_type_code(tt: ThreadType) -> u8 {
@@ -117,7 +158,16 @@ impl Db {
 
     /// Store one message and touch its conversation, in one transaction.
     /// Idempotent: a duplicate id updates nothing.
+    #[cfg(test)]
     pub async fn put_message(&self, m: &StoredMessage) -> Result<(), String> {
+        self.put_message_with_read(m, None).await
+    }
+
+    pub async fn put_message_with_read(
+        &self,
+        m: &StoredMessage,
+        read_up_to: Option<i64>,
+    ) -> Result<(), String> {
         let m = m.clone();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -126,6 +176,10 @@ impl Db {
             write_message(&tx, &m).map_err(|e| e.to_string())?;
             touch_conversation(&tx, &m.thread_id, m.thread_type, m.ts)
                 .map_err(|e| e.to_string())?;
+            if let Some(ts) = read_up_to {
+                tx.execute("UPDATE conversations SET last_read_ts = MAX(last_read_ts, ?1) WHERE thread_id = ?2",
+                    params![ts, m.thread_id]).map_err(|e| e.to_string())?;
+            }
             tx.commit().map_err(|e| e.to_string())
         })
         .await
@@ -134,6 +188,7 @@ impl Db {
 
     /// Batch-store messages of one conversation (history pages, cache merges)
     /// in a single transaction, then touch the conversation once.
+    #[cfg(test)]
     pub async fn put_messages(
         &self,
         msgs: Vec<StoredMessage>,
@@ -141,20 +196,130 @@ impl Db {
     ) -> Result<(), String> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let last_ts = msgs.iter().map(|m| m.ts).max().unwrap_or(0);
-            let thread_id = msgs.first().map(|m| m.thread_id.clone());
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
             for m in &msgs {
+                if m.thread_type != thread_type {
+                    return Err("mixed thread types in history batch".into());
+                }
                 write_message(&tx, m).map_err(|e| e.to_string())?;
-            }
-            if let Some(tid) = thread_id {
-                touch_conversation(&tx, &tid, thread_type, last_ts).map_err(|e| e.to_string())?;
+                touch_conversation(&tx, &m.thread_id, m.thread_type, m.ts)
+                    .map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| format!("cache task failed: {e}"))?
+    }
+
+    /// Persist a complete global API page and its cursor atomically. A failed
+    /// transaction leaves both the old messages and resume position intact.
+    pub async fn put_history(
+        &self,
+        msgs: Vec<StoredMessage>,
+        thread_type: u8,
+        cursor: Option<String>,
+        advance_older: bool,
+        completed_newest_ts: Option<i64>,
+    ) -> Result<(), String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let newest = completed_newest_ts.unwrap_or(0);
+            for message in &msgs {
+                if message.thread_type != thread_type { return Err("mixed thread types in history page".into()); }
+                write_message(&tx, message).map_err(|e| e.to_string())?;
+                touch_conversation(&tx, &message.thread_id, thread_type, message.ts).map_err(|e| e.to_string())?;
+            }
+            tx.execute("INSERT INTO sync_state (thread_type, older_cursor, newest_ts) VALUES (?1, ?2, ?3)
+                ON CONFLICT(thread_type) DO UPDATE SET
+                older_cursor = CASE WHEN ?4 AND excluded.older_cursor IS NOT NULL THEN excluded.older_cursor ELSE sync_state.older_cursor END,
+                newest_ts = MAX(sync_state.newest_ts, excluded.newest_ts)",
+                params![thread_type, cursor, newest, advance_older]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn load_sync_state(&self) -> Result<Vec<SyncState>, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            let mut query = conn
+                .prepare("SELECT thread_type, older_cursor, newest_ts FROM sync_state")
+                .map_err(|e| e.to_string())?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok(SyncState {
+                        thread_type: row.get(0)?,
+                        older_cursor: row.get(1)?,
+                        newest_ts: row.get(2)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    pub async fn load_older_thread(
+        &self,
+        thread_id: &str,
+        before_id: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredMessage>, String> {
+        let (thread_id, before_id) = (thread_id.to_string(), before_id.to_string());
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            let mut query = conn.prepare("SELECT msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type, receipt, reactions
+                FROM messages WHERE thread_id = ?1 AND (ts, rowid) <
+                (SELECT ts, rowid FROM messages WHERE thread_id = ?1 AND msg_id = ?2)
+                ORDER BY ts DESC, rowid DESC LIMIT ?3").map_err(|e| e.to_string())?;
+            let rows = query.query_map(params![thread_id, before_id, limit], row_message).map_err(|e| e.to_string())?;
+            let mut messages = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            messages.reverse();
+            Ok(messages)
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn recall(&self, recall: Recall) -> Result<(), String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            if recall.msg_id.is_empty() && recall.cli_msg_id.is_empty() { return Err("recall without an identifier".into()); }
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute("INSERT OR IGNORE INTO recalled_messages (thread_id, msg_id, cli_msg_id) VALUES (?1, ?2, ?3)",
+                params![recall.thread_id, recall.msg_id, recall.cli_msg_id]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM messages WHERE thread_id = ?1 AND ((?2 != '' AND msg_id = ?2) OR (?3 != '' AND cli_msg_id = ?3))",
+                params![recall.thread_id, recall.msg_id, recall.cli_msg_id]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    pub async fn load_recalls(&self) -> Result<Vec<Recall>, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            let mut query = conn
+                .prepare("SELECT thread_id, msg_id, cli_msg_id FROM recalled_messages")
+                .map_err(|e| e.to_string())?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok(Recall {
+                        thread_id: row.get(0)?,
+                        msg_id: row.get(1)?,
+                        cli_msg_id: row.get(2)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Cached conversations, newest activity first (for the startup sidebar).
@@ -181,6 +346,23 @@ impl Db {
         .map_err(|e| format!("cache task failed: {e}"))?
     }
 
+    /// Insert or refresh a conversation row without a message yet.
+    pub async fn upsert_conversation(
+        &self,
+        thread_id: &str,
+        thread_type: u8,
+        last_ts: i64,
+    ) -> Result<(), String> {
+        let (thread_id, thread_type, last_ts) = (thread_id.to_string(), thread_type, last_ts);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
+            touch_conversation(&conn, &thread_id, thread_type, last_ts).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("cache task failed: {e}"))?
+    }
+
     /// One conversation's cached messages, newest last, capped.
     pub async fn load_thread(
         &self,
@@ -195,7 +377,7 @@ impl Db {
                 .prepare_cached(
                     "SELECT msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type, receipt, reactions
                      FROM messages WHERE thread_id = ?1
-                     ORDER BY ts DESC, msg_id DESC LIMIT ?2",
+                     ORDER BY ts DESC, rowid DESC LIMIT ?2",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
@@ -210,14 +392,16 @@ impl Db {
     }
 
     /// Remove a recalled message from the cache.
+    #[cfg(test)]
     pub async fn delete_message(&self, msg_id: &str) -> Result<(), String> {
         let msg_id = msg_id.to_string();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
-            conn.execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])
-                .map_err(|e| e.to_string())?;
-            Ok(())
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute("INSERT OR IGNORE INTO recalled_messages (thread_id, msg_id, cli_msg_id) SELECT thread_id, msg_id, cli_msg_id FROM messages WHERE msg_id = ?1", params![msg_id]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| format!("cache task failed: {e}"))?
@@ -247,7 +431,7 @@ impl Db {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|_| "database is locked".to_string())?;
             conn.execute(
-                "UPDATE messages SET receipt = ?1 WHERE msg_id = ?2",
+                "UPDATE messages SET receipt = MAX(receipt, ?1) WHERE msg_id = ?2",
                 params![v, msg_id],
             )
             .map_err(|e| e.to_string())?;
@@ -277,6 +461,54 @@ impl Db {
 }
 
 fn write_message(conn: &Connection, m: &StoredMessage) -> Result<(), rusqlite::Error> {
+    if m.msg_id.trim().is_empty() || m.thread_id.trim().is_empty() || m.thread_type > 1 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "invalid message identity".into(),
+        ));
+    }
+    let recalled: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recalled_messages WHERE thread_id = ?1
+        AND ((msg_id != '' AND msg_id = ?2) OR (cli_msg_id != '' AND cli_msg_id = ?3)))",
+        params![m.thread_id, m.msg_id, m.cli_msg_id],
+        |row| row.get(0),
+    )?;
+    if recalled {
+        return Ok(());
+    }
+    if !m.cli_msg_id.is_empty() {
+        let duplicate: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1
+            AND thread_type = ?2 AND cli_msg_id = ?3 AND msg_id != ?4)",
+            params![m.thread_id, m.thread_type, m.cli_msg_id, m.msg_id],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            return Ok(());
+        }
+    }
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT raw FROM messages WHERE msg_id = ?1 AND thread_id = ?2",
+            params![m.msg_id, m.thread_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(previous) = previous {
+        let incomplete = serde_json::from_str::<serde_json::Value>(&previous)
+            .ok()
+            .is_none_or(|raw| raw.get("uidFrom").is_none() || raw.get("content").is_none());
+        let complete = serde_json::from_str::<serde_json::Value>(&m.raw)
+            .ok()
+            .is_some_and(|raw| raw.get("uidFrom").is_some() && raw.get("content").is_some());
+        if incomplete && complete {
+            // Authoritative history can repair older local acknowledgement rows.
+            // Keep receipt/reaction state; this is not a message-edit protocol.
+            conn.execute("UPDATE messages SET raw = ?1, sender_id = ?2, ts = ?3,
+                is_self = ?4, msg_type = ?5, cli_msg_id = CASE WHEN cli_msg_id = '' THEN ?6 ELSE cli_msg_id END
+                WHERE msg_id = ?7 AND thread_id = ?8",
+                params![m.raw, m.sender_id, m.ts, m.is_self, m.msg_type, m.cli_msg_id, m.msg_id, m.thread_id])?;
+        }
+    }
     conn.execute(
         "INSERT OR IGNORE INTO messages
          (msg_id, cli_msg_id, thread_id, sender_id, ts, is_self, msg_type, raw, thread_type, receipt, reactions)
@@ -379,7 +611,21 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
              ALTER TABLE messages ADD COLUMN reactions TEXT NOT NULL DEFAULT '[]';",
         )?;
     }
-    // if version < 3 { ... }
+    if version < 3 {
+        conn.execute_batch("BEGIN;
+            CREATE TABLE IF NOT EXISTS sync_state (
+                thread_type INTEGER PRIMARY KEY, older_cursor TEXT, newest_ts INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS recalled_messages (
+                thread_id TEXT NOT NULL, msg_id TEXT NOT NULL, cli_msg_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(thread_id, msg_id, cli_msg_id));
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_cli ON messages (thread_id, thread_type, cli_msg_id);
+            CREATE INDEX IF NOT EXISTS idx_recalls_message ON recalled_messages (thread_id, msg_id);
+            CREATE INDEX IF NOT EXISTS idx_recalls_cli ON recalled_messages (thread_id, cli_msg_id);
+            INSERT OR IGNORE INTO sync_state (thread_type, newest_ts)
+                SELECT thread_type, MAX(ts) FROM messages GROUP BY thread_type;
+            PRAGMA user_version = 3;
+            COMMIT;")?;
+    }
     if version != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -425,6 +671,290 @@ mod tests {
         let path = dir.join(format!("zalogtk-test-{name}-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[tokio::test]
+    async fn authoritative_frame_repairs_legacy_acknowledgement_without_losing_decorations() {
+        let path = temp_db("legacy-ack-repair");
+        let db = Db::open(&path).unwrap();
+        let mut legacy = test_msg("1", 100, "friend1", 0);
+        legacy.raw = json!({"msgId": "1"}).to_string();
+        db.put_message(&legacy).await.unwrap();
+        db.set_receipt("1", 2).await.unwrap();
+        db.set_reactions("1", r#"[{"u":"me","i":"/-heart"}]"#.into())
+            .await
+            .unwrap();
+        let raw = json!({"uidFrom": "friend1", "idTo": "me1", "msgId": "1", "cliMsgId": "c1",
+            "ts": 101, "msgType": "webchat", "content": "recovered text"});
+        let frame = ZaloMessage::from_json(&raw, ThreadType::User, "me1").unwrap();
+        db.put_history(
+            vec![StoredMessage::from_message(&frame)],
+            0,
+            Some("1".into()),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let saved = Db::open(&path)
+            .unwrap()
+            .load_thread("friend1", 20)
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].receipt, 2);
+        assert!(saved[0].reactions.contains("/-heart"));
+        assert_eq!(saved[0].ts, 101);
+        assert_eq!(
+            saved[0].clone().into_message("me1").unwrap().text(),
+            Some("recovered text")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn new_conversation_message_and_read_cursor_commit_together() {
+        let path = temp_db("message-read-cursor");
+        let db = Db::open(&path).unwrap();
+        db.put_message_with_read(&test_msg("1", 100, "friend1", 0), Some(100))
+            .await
+            .unwrap();
+        let restored = Db::open(&path).unwrap().load_conversations().await.unwrap();
+        assert_eq!(restored[0].last_read_ts, 100);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn v2_migration_preserves_rows_and_seeds_sync_boundary() {
+        let path = temp_db("migration-v2");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE conversations (thread_id TEXT PRIMARY KEY, thread_type INTEGER NOT NULL DEFAULT 0,
+            last_ts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, last_read_ts INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE messages (msg_id TEXT PRIMARY KEY, cli_msg_id TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL,
+            sender_id TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, is_self INTEGER NOT NULL DEFAULT 0,
+            msg_type TEXT NOT NULL DEFAULT '', raw TEXT NOT NULL, thread_type INTEGER NOT NULL DEFAULT 0,
+            receipt INTEGER NOT NULL DEFAULT 0, reactions TEXT NOT NULL DEFAULT '[]');
+            INSERT INTO conversations VALUES ('friend1', 0, 100, 100, 50);
+            INSERT INTO messages VALUES ('1', 'c1', 'friend1', 'friend1', 100, 0, 'webchat', '{}', 0, 2, '[]');
+            PRAGMA user_version = 2;").unwrap();
+        drop(conn);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.load_conversations().await.unwrap()[0].last_read_ts, 50);
+        assert_eq!(db.load_thread("friend1", 20).await.unwrap()[0].receipt, 2);
+        assert_eq!(db.load_sync_state().await.unwrap()[0].newest_ts, 100);
+        assert_eq!(
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn global_history_page_commits_all_conversations_and_cursor_together() {
+        let path = temp_db("global-sync");
+        let db = Db::open(&path).unwrap();
+        let first = test_msg("1", 100, "g1", 1);
+        let second = test_msg("2", 200, "g2", 1);
+        db.put_history(
+            vec![second.clone(), first.clone()],
+            1,
+            Some("1".into()),
+            true,
+            Some(200),
+        )
+        .await
+        .unwrap();
+        db.put_history(vec![first, second], 1, Some("1".into()), true, None)
+            .await
+            .unwrap();
+        let reopened = Db::open(&path).unwrap();
+        let conversations = reopened.load_conversations().await.unwrap();
+        assert_eq!(conversations.len(), 2);
+        assert_eq!(reopened.load_thread("g1", 20).await.unwrap()[0].ts, 100);
+        assert_eq!(reopened.load_thread("g2", 20).await.unwrap()[0].ts, 200);
+        assert_eq!(
+            reopened.load_sync_state().await.unwrap(),
+            vec![SyncState {
+                thread_type: 1,
+                older_cursor: Some("1".into()),
+                newest_ts: 200
+            }]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn failed_page_rolls_back_messages_conversations_and_resume_cursor() {
+        let path = temp_db("sync-rollback");
+        let db = Db::open(&path).unwrap();
+        db.put_history(
+            vec![test_msg("1", 100, "g1", 1)],
+            1,
+            Some("1".into()),
+            true,
+            Some(100),
+        )
+        .await
+        .unwrap();
+        let mut invalid = test_msg("3", 300, "g3", 1);
+        invalid.msg_id.clear();
+        assert!(db
+            .put_history(
+                vec![test_msg("2", 200, "g2", 1), invalid],
+                1,
+                Some("3".into()),
+                true,
+                Some(300)
+            )
+            .await
+            .is_err());
+        assert!(db.load_thread("g2", 20).await.unwrap().is_empty());
+        assert_eq!(db.load_conversations().await.unwrap().len(), 1);
+        assert_eq!(db.load_sync_state().await.unwrap()[0].newest_ts, 100);
+        assert_eq!(
+            db.load_sync_state().await.unwrap()[0]
+                .older_cursor
+                .as_deref(),
+            Some("1")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn partial_catchup_preserves_completed_watermark_until_gap_is_filled() {
+        let path = temp_db("sync-interruption");
+        let db = Db::open(&path).unwrap();
+        db.put_history(
+            vec![test_msg("1", 100, "friend1", 0)],
+            0,
+            Some("1".into()),
+            true,
+            Some(100),
+        )
+        .await
+        .unwrap();
+        db.put_history(vec![test_msg("3", 300, "friend1", 0)], 0, None, false, None)
+            .await
+            .unwrap();
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(reopened.load_sync_state().await.unwrap()[0].newest_ts, 100);
+        reopened
+            .put_history(
+                vec![
+                    test_msg("2", 200, "friend1", 0),
+                    test_msg("3", 300, "friend1", 0),
+                ],
+                0,
+                None,
+                false,
+                Some(300),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reopened.load_thread("friend1", 20).await.unwrap().len(), 3);
+        assert_eq!(reopened.load_sync_state().await.unwrap()[0].newest_ts, 300);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn client_id_dedup_is_scoped_to_the_correct_conversation() {
+        let path = temp_db("client-dedup");
+        let db = Db::open(&path).unwrap();
+        let first = test_msg("1", 100, "g1", 1);
+        let mut duplicate = first.clone();
+        duplicate.msg_id = "different-server-id".into();
+        db.put_message(&first).await.unwrap();
+        db.put_message(&duplicate).await.unwrap();
+        let mut other = test_msg("2", 100, "g2", 1);
+        other.cli_msg_id = first.cli_msg_id.clone();
+        db.put_message(&other).await.unwrap();
+        assert_eq!(db.load_thread("g1", 20).await.unwrap().len(), 1);
+        assert_eq!(db.load_thread("g2", 20).await.unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn recalls_before_history_and_after_restart_prevent_resurrection() {
+        let path = temp_db("recall-replay");
+        let db = Db::open(&path).unwrap();
+        db.recall(Recall {
+            thread_id: "friend1".into(),
+            msg_id: "1".into(),
+            cli_msg_id: "c1".into(),
+        })
+        .await
+        .unwrap();
+        db.put_message(&test_msg("1", 100, "friend1", 0))
+            .await
+            .unwrap();
+        assert!(db.load_thread("friend1", 20).await.unwrap().is_empty());
+        let reopened = Db::open(&path).unwrap();
+        let mut echo = test_msg("2", 100, "friend1", 0);
+        echo.cli_msg_id = "c1".into();
+        reopened
+            .put_history(vec![echo], 0, Some("2".into()), true, None)
+            .await
+            .unwrap();
+        assert!(reopened
+            .load_thread("friend1", 20)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(reopened.load_recalls().await.unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn older_local_pages_preserve_equal_timestamp_order_without_network() {
+        let path = temp_db("offline-pages");
+        let db = Db::open(&path).unwrap();
+        for id in ["c", "a", "b", "d"] {
+            db.put_message(&test_msg(id, 100, "friend1", 0))
+                .await
+                .unwrap();
+        }
+        let reopened = Db::open(&path).unwrap();
+        let latest = reopened.load_thread("friend1", 2).await.unwrap();
+        assert_eq!(
+            latest.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            ["b", "d"]
+        );
+        let older = reopened.load_older_thread("friend1", "b", 2).await.unwrap();
+        assert_eq!(
+            older.iter().map(|m| m.msg_id.as_str()).collect::<Vec<_>>(),
+            ["c", "a"]
+        );
+        assert!(older.iter().all(|m| m.ts == 100));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn local_sent_text_restores_without_login_or_server_echo() {
+        let path = temp_db("local-send-restore");
+        let db = Db::open(&path).unwrap();
+        let raw = json!({"uidFrom": "me1", "idTo": "friend1", "msgId": "sent", "cliMsgId": "csent", "ts": 123, "msgType": "webchat", "content": "saved text"});
+        let mut message = ZaloMessage::from_json(&raw, ThreadType::User, "me1").unwrap();
+        message.raw = json!({"error_code": 0});
+        db.put_message(&StoredMessage::from_message(&message))
+            .await
+            .unwrap();
+        let restored = Db::open(&path)
+            .unwrap()
+            .load_thread("friend1", 20)
+            .await
+            .unwrap()[0]
+            .clone()
+            .into_message("")
+            .unwrap();
+        assert_eq!(restored.text(), Some("saved text"));
+        assert!(restored.is_self);
+        assert_eq!(restored.thread_id, "friend1");
+        assert_eq!(restored.ts, 123);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -596,6 +1126,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_new_conversation_is_persisted_and_loaded() {
+        let path = temp_db("new-conversation");
+        let db = Db::open(&path).expect("open");
+        db.upsert_conversation("friend9", 0, 100)
+            .await
+            .expect("upsert DM");
+        db.upsert_conversation("group9", 1, 200)
+            .await
+            .expect("upsert group");
+        let convs = db.load_conversations().await.expect("load");
+        assert_eq!(convs.len(), 2);
+        assert_eq!(
+            (convs[0].thread_id.as_str(), convs[0].thread_type),
+            ("group9", 1)
+        );
+        assert_eq!(
+            (convs[1].thread_id.as_str(), convs[1].thread_type),
+            ("friend9", 0)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn reopening_runs_migrations_from_version_zero() {
         // Simulate a v0 database (fresh file, user_version 0): opening it must
         // bring it to the current schema without losing older data written
@@ -612,20 +1165,21 @@ mod tests {
         }
         // Reopen: migrations must be idempotent and data must survive.
         let db = Db::open(&path).expect("reopen");
-        let conn = db.conn.lock().unwrap();
-        let v: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, SCHEMA_VERSION);
-        let tables: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('conversations','messages')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 2);
-        drop(conn);
+        {
+            let conn = db.conn.lock().unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION);
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('conversations','messages')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 2);
+        }
         let loaded = db
             .load_thread("friend1", 10)
             .await

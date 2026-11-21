@@ -12,15 +12,6 @@ pub enum Role {
     Deputy,
 }
 
-impl Role {
-    pub fn label(self) -> &'static str {
-        match self {
-            Role::Admin => "Admin",
-            Role::Deputy => "Deputy",
-        }
-    }
-}
-
 /// Read the admin/deputy roles out of one `gridInfoMap[<id>]` entry. Zalo's
 /// answer has carried several spellings over time (`creatorId`, `adminIds`,
 /// `deputyIds`, per-member `role`), so all known shapes are checked

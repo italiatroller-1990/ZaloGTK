@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn global_page_budget_bounds_total_requests() {
         let mut store = HistoryStore::default();
-        let mut thread = ThreadHistory::default();
+        let thread = ThreadHistory::default();
         while store.decide("a", ThreadType::Group, &thread) == Decision::Request {
             store.begin(ThreadType::Group, "a", ReqKind::Initial);
             store.finish_page(ThreadType::Group, false);

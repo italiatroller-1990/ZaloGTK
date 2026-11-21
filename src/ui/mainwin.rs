@@ -40,6 +40,7 @@ pub struct MainUi {
     pub info_btn: Button,
     pub toast_overlay: adw::ToastOverlay,
     pub conversations: ListBox,
+    pub new_chat_btn: Button,
     pub search: gtk4::SearchEntry,
     pub stack: Stack,
     pub message_stack: Stack,
@@ -98,8 +99,12 @@ impl MainUi {
             .tooltip_text("Menu")
             .build();
 
+        let new_chat_btn = Button::from_icon_name("list-add-symbolic");
+        new_chat_btn.set_tooltip_text(Some("New chat or group"));
+
         let sidebar_header = adw::HeaderBar::new();
         sidebar_header.set_title_widget(Some(&adw::WindowTitle::new("Chats", "")));
+        sidebar_header.pack_start(&new_chat_btn);
         sidebar_header.pack_end(&menu_btn);
 
         let sidebar_view = adw::ToolbarView::new();
@@ -320,6 +325,7 @@ impl MainUi {
             info_btn,
             toast_overlay,
             conversations,
+            new_chat_btn,
             search,
             stack,
             message_stack,
@@ -348,13 +354,6 @@ impl MainUi {
             toast.set_timeout(5);
             self.toast_overlay.add_toast(toast);
         }
-    }
-
-    /// Show a conversation in the chat header (avatar initials + title).
-    pub fn set_chat_header(&self, name: &str, subtitle: &str) {
-        self.header_title.set_title(name);
-        self.header_title.set_subtitle(subtitle);
-        self.header_avatar.set_text(Some(name));
     }
 
     pub fn clear_rows(list: &ListBox) {

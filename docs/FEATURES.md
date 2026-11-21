@@ -3,6 +3,10 @@
 Implementation details and the current feature/limitation list. The
 [README](../README.md) stays short; this file carries the details.
 
+See [Contacts and synchronization](CONTACTS_AND_SYNC.md) for the contact GET
+fix, profile-picture cache, schema version 3, reconnect catch-up, and offline
+browsing behavior and verification limits.
+
 ## Implemented today
 
 ### Login and session
@@ -120,6 +124,10 @@ Implementation details and the current feature/limitation list. The
 - **Attachment sending**: File chooser dialog attached to the composer paperclip button, uploading photos or files via `client.send_attachment()`.
 - **Sticker drawer & search**: Smiley button opens a sticker popover with real-time keyword search (`client.search_stickers()`) and click-to-send (`client.send_sticker()`).
 - **Cloud của tôi (My Cloud)**: A dedicated personal chat for notes and cross-device file storage permanently pinned at the top of the conversation list.
+- **New Chat / New Group**: The sidebar `+` button opens a dialog with two pages:
+  - *New Chat* looks up a Zalo user by phone number (`client.find_user()`), then can open a direct chat immediately or send a friend request (`client.send_friend_request()`).
+  - *New Group* uses the friend list loaded with `get_all_friends` (`client.friends()`), lets the user select members and an optional name/avatar, and creates the group with `client.create_group()`.
+  - Newly created direct chats and groups are persisted as empty conversation rows in SQLite and opened immediately.
 - **Image Lightbox**: Clicking any photo in a conversation opens a focused viewer window with full zoom and inspection.
 
 ### GNOME / libadwaita interface
@@ -146,26 +154,36 @@ Implementation details and the current feature/limitation list. The
 - Light/dark follow the GNOME setting (`AdwStyleManager`); accent colors come
   from the `@accent_*` semantic tokens, so the system accent is respected.
 
-### Clipboard image attachments
+### Clipboard and drag-and-drop attachments
 
 - `Ctrl+V` in the composer is handled by a global-scope `ShortcutController`.
-  When the clipboard advertises an image mime type (PNG/JPEG/WebP), the image
-  is read asynchronously via `gdk::Clipboard::read_future` in 1 MiB chunks
-  with a 32 MiB cap — the GTK main thread never blocks and no temporary
-  files are written.
+  The entry's `paste-clipboard` signal also covers Paste from the context
+  menu. When the clipboard advertises an image mime type (PNG/JPEG/WebP), the
+  image is read asynchronously via `gdk::Clipboard::read_future` in 1 MiB
+  chunks with a 32 MiB cap — the GTK main thread never blocks and no
+  temporary files are written.
+- Files copied in a file manager are detected through GDK's `FileList` type
+  and passed through the same pending-attachment pipeline. A copied browser
+  link (`text/uri-list`) remains ordinary text and is never attached.
+- Files and screenshot textures can be dropped anywhere on the main window.
+  File metadata is queried before reading, so a file over the 256 MiB local
+  cap is rejected without buffering it; the stream is also capped while it
+  is read in case the file grows after the metadata check.
 - The raw bytes go to the UI event loop, are decoded once into a
   `gdk::Texture` for the preview, and are kept in a `PendingList` (max 10
   items) until sent or removed.
-- Pending images render as a thumbnail strip above the composer: 72×72
-  cover-fit preview, a remove button, a spinner while uploading and a red
-  frame with the error on failure. Failed items stay pending and are retried
-  on the next Send.
+- Pending attachments render as a thumbnail strip above the composer: images
+  use a 72×72 cover-fit preview, while generic files use a MIME-type icon.
+  Each item has a remove button, a spinner while uploading and a red frame
+  with the error on failure. Failed items stay pending and are retried on the
+  next Send.
 - Sending uploads each pending image from memory via
   `zca_rust::Upload::bytes` + `client.send_attachment()` — the same pipeline
   as picked files, honoring the server's share limits.
-- Text compatibility: when the clipboard has no image mime (or the composer
-  is not focused), the shortcut returns `Propagation::Proceed` and the
-  entry's normal text paste runs; binary data never reaches the text entry.
+- Text compatibility: when the clipboard has no image or file-list payload
+  (or the composer is not focused), the shortcut returns
+  `Propagation::Proceed` and the entry's normal text paste runs; binary data
+  never reaches the text entry.
 - Multiple sequential pastes accumulate up to the cap; each can be removed
   individually before sending.
 

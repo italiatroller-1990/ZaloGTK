@@ -8,6 +8,32 @@
 /// UI or exhaust memory.
 pub const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Hard cap when reading a copied/dropped file into memory (256 MiB, matching
+/// the attachment download limit). The file's size is known from its metadata
+/// before reading, so oversized files are refused without buffering them.
+pub const MAX_PENDING_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Whether a MIME type should use a decoded image preview rather than the
+/// generic symbolic file icon.
+pub fn is_image_mime(mime: &str) -> bool {
+    mime.to_ascii_lowercase().starts_with("image/")
+}
+
+/// A symbolic icon for a pending attachment's mime type, used when there is no
+/// preview texture (non-image files).
+pub fn mime_icon(mime: &str) -> &'static str {
+    let m = mime.to_ascii_lowercase();
+    if m.starts_with("image/") {
+        "image-x-generic-symbolic"
+    } else if m.starts_with("video/") {
+        "video-x-generic-symbolic"
+    } else if m.starts_with("audio/") {
+        "audio-x-generic-symbolic"
+    } else {
+        "text-x-generic-symbolic"
+    }
+}
+
 /// Clipboard mime types we accept as images, in the order we prefer them.
 /// PNG and JPEG are the guaranteed ones (every GDK image loader handles them);
 /// WebP is included because Zalo sends WebP photos and GDK ships a WebP
@@ -97,9 +123,15 @@ impl PendingList {
         }
     }
 
-    /// Add a clipboard image. Refused when the list is full or the payload is
-    /// over the hard cap; the id of the new item is returned on success.
-    pub fn add(&mut self, name: String, mime: String, bytes: Vec<u8>) -> Result<u64, String> {
+    /// Add a pending attachment. Refused when the list is full or the payload
+    /// is over `max_bytes`; the id of the new item is returned on success.
+    pub fn add(
+        &mut self,
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+        max_bytes: u64,
+    ) -> Result<u64, String> {
         if self.items.len() >= self.max_items {
             return Err(format!(
                 "At most {} attachments can be pending",
@@ -107,13 +139,13 @@ impl PendingList {
             ));
         }
         if bytes.is_empty() {
-            return Err("The clipboard image is empty".into());
+            return Err("The attachment is empty".into());
         }
-        if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+        if bytes.len() as u64 > max_bytes {
             return Err(format!(
-                "The clipboard image is {} MiB, over the {} MiB limit",
+                "The attachment is {} MiB, over the {} MiB limit",
                 bytes.len() / (1024 * 1024),
-                MAX_CLIPBOARD_IMAGE_BYTES / (1024 * 1024)
+                max_bytes / (1024 * 1024)
             ));
         }
         let id = self.next_id;
@@ -154,10 +186,6 @@ impl PendingList {
         &self.items
     }
 
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -169,10 +197,6 @@ impl PendingList {
             .filter(|a| !matches!(a.state, PendingState::Uploading))
             .map(|a| a.id)
             .collect()
-    }
-
-    pub fn clear(&mut self) {
-        self.items.clear();
     }
 }
 
@@ -236,22 +260,44 @@ mod tests {
     fn pending_list_adds_removes_and_caps() {
         let mut l = PendingList::new(2);
         let a = l
-            .add("clipboard.png".into(), "image/png".into(), vec![1, 2, 3])
+            .add(
+                "clipboard.png".into(),
+                "image/png".into(),
+                vec![1, 2, 3],
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            )
             .unwrap();
         let b = l
-            .add("clipboard.jpg".into(), "image/jpeg".into(), vec![4])
+            .add(
+                "clipboard.jpg".into(),
+                "image/jpeg".into(),
+                vec![4],
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            )
             .unwrap();
         assert_ne!(a, b);
-        assert_eq!(l.len(), 2);
+        assert_eq!(l.items.len(), 2);
         assert!(
-            l.add("c.png".into(), "image/png".into(), vec![5]).is_err(),
+            l.add(
+                "c.png".into(),
+                "image/png".into(),
+                vec![5],
+                MAX_CLIPBOARD_IMAGE_BYTES
+            )
+            .is_err(),
             "cap reached"
         );
         assert!(l.remove(a));
         assert!(!l.remove(a), "already gone");
-        assert_eq!(l.len(), 1);
+        assert_eq!(l.items.len(), 1);
         assert!(
-            l.add("c.png".into(), "image/png".into(), vec![5]).is_ok(),
+            l.add(
+                "c.png".into(),
+                "image/png".into(),
+                vec![5],
+                MAX_CLIPBOARD_IMAGE_BYTES
+            )
+            .is_ok(),
             "room again"
         );
     }
@@ -259,9 +305,23 @@ mod tests {
     #[test]
     fn pending_list_rejects_empty_and_oversize() {
         let mut l = PendingList::new(4);
-        assert!(l.add("c.png".into(), "image/png".into(), vec![]).is_err());
+        assert!(l
+            .add(
+                "c.png".into(),
+                "image/png".into(),
+                vec![],
+                MAX_CLIPBOARD_IMAGE_BYTES
+            )
+            .is_err());
         let big = vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES as usize + 1];
-        let err = l.add("c.png".into(), "image/png".into(), big).unwrap_err();
+        let err = l
+            .add(
+                "c.png".into(),
+                "image/png".into(),
+                big,
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            )
+            .unwrap_err();
         assert!(err.contains("over the"), "{err}");
         assert!(l.is_empty());
     }
@@ -269,14 +329,70 @@ mod tests {
     #[test]
     fn unsent_ids_skip_uploading_items() {
         let mut l = PendingList::new(4);
-        let a = l.add("a.png".into(), "image/png".into(), vec![1]).unwrap();
-        let b = l.add("b.png".into(), "image/png".into(), vec![2]).unwrap();
-        let c = l.add("c.png".into(), "image/png".into(), vec![3]).unwrap();
+        let a = l
+            .add(
+                "a.png".into(),
+                "image/png".into(),
+                vec![1],
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            )
+            .unwrap();
+        let b = l
+            .add(
+                "b.png".into(),
+                "image/png".into(),
+                vec![2],
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            )
+            .unwrap();
+        let c = l
+            .add(
+                "c.png".into(),
+                "image/png".into(),
+                vec![3],
+                MAX_CLIPBOARD_IMAGE_BYTES,
+            )
+            .unwrap();
         l.set_state(b, PendingState::Uploading);
         l.set_state(c, PendingState::Failed("boom".into()));
         assert_eq!(l.unsent_ids(), vec![a, c]);
-        assert!(l.set_state(999, PendingState::Ready) == false);
-        l.clear();
+        assert!(!l.set_state(999, PendingState::Ready));
+        l.items.clear();
         assert!(l.is_empty());
+    }
+
+    #[test]
+    fn mime_icon_picks_a_symbolic_icon() {
+        assert!(is_image_mime("image/png"));
+        assert!(is_image_mime("IMAGE/JPEG"));
+        assert!(!is_image_mime("application/pdf"));
+        assert_eq!(mime_icon("image/png"), "image-x-generic-symbolic");
+        assert_eq!(mime_icon("VIDEO/MP4"), "video-x-generic-symbolic");
+        assert_eq!(mime_icon("audio/ogg"), "audio-x-generic-symbolic");
+        assert_eq!(mime_icon("application/pdf"), "text-x-generic-symbolic");
+        assert_eq!(mime_icon("text/plain"), "text-x-generic-symbolic");
+    }
+
+    #[test]
+    fn file_attachments_can_use_a_larger_cap_than_images() {
+        let mut l = PendingList::new(4);
+        // 40 MiB: over the image cap, fine for a file.
+        let big = vec![0u8; 40 * 1024 * 1024];
+        assert!(l
+            .add(
+                "big.png".into(),
+                "image/png".into(),
+                big.clone(),
+                MAX_CLIPBOARD_IMAGE_BYTES
+            )
+            .is_err());
+        assert!(l
+            .add(
+                "big.png".into(),
+                "image/png".into(),
+                big,
+                MAX_PENDING_FILE_BYTES
+            )
+            .is_ok());
     }
 }

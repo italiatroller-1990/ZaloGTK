@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use gtk4::prelude::*;
 use gtk4::{Align, Box, Label, ListBoxRow, Orientation};
-use libadwaita as adw;
 use zca_rust::ThreadType;
 
 use crate::model::Thread;
@@ -85,8 +84,6 @@ impl Sidebar {
             });
         }
 
-        convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then(a.name.cmp(&b.name)));
-
         // Contacts without any thread/cached entry: always present.
         for (uid, name) in friends {
             if !convs.iter().any(|c| c.thread_id == *uid) {
@@ -114,6 +111,13 @@ impl Sidebar {
                 });
             }
         }
+
+        // Sort all conversations uniformly: newest activity first, then by name.
+        convs.sort_by(|a, b| {
+            b.last_ts
+                .cmp(&a.last_ts)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
 
         if !search.is_empty() {
             convs.retain(|c| c.name.to_lowercase().contains(search));
@@ -144,8 +148,11 @@ fn name_of(
 }
 
 /// Build one sidebar row widget for a conversation.
-pub fn conv_row(conv: &Conversation) -> ListBoxRow {
-    let root = conv_row_content(conv);
+pub fn conv_row(
+    conv: &Conversation,
+    avatars: &std::rc::Rc<std::cell::RefCell<super::avatars::AvatarStore>>,
+) -> ListBoxRow {
+    let root = conv_row_content(conv, avatars);
     ListBoxRow::builder().child(&root).activatable(true).build()
 }
 
@@ -153,8 +160,12 @@ pub fn conv_row(conv: &Conversation) -> ListBoxRow {
 /// when only the preview changes). The avatar is a native AdwAvatar showing
 /// the contact's initials; selected/hover states come from the ListBox's
 /// `navigation-sidebar` class.
-pub fn conv_row_content(conv: &Conversation) -> Box {
-    let avatar = adw::Avatar::new(AVATAR_SIZE, Some(&conv.name), true);
+pub fn conv_row_content(
+    conv: &Conversation,
+    avatars: &std::rc::Rc<std::cell::RefCell<super::avatars::AvatarStore>>,
+) -> Box {
+    let avatar =
+        super::avatars::AvatarStore::widget(avatars, &conv.thread_id, &conv.name, AVATAR_SIZE);
     avatar.set_valign(Align::Center);
 
     let name = Label::new(Some(&conv.name));
@@ -304,8 +315,8 @@ mod tests {
         let cached = HashMap::new();
         let first = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
         let ids: Vec<_> = first.iter().map(|c| c.thread_id.as_str()).collect();
-        // Both friends should appear: u1 with no thread (pending), u2 with empty thread
-        assert_eq!(ids, vec!["u2", "u1"]);
+        // Both friends have no activity, so sort by name even with an empty thread.
+        assert_eq!(ids, vec!["u1", "u2"]);
     }
 
     #[test]
