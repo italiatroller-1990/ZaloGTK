@@ -7,8 +7,8 @@ license = "Apache-2.0"
 
 [dependencies]
 # Unofficial Zalo Web API client (QR/cookie login, realtime listener, sending).
-# Not on crates.io yet: use the git repository.
-zca-rust = { git = "https://github.com/huydangg/zca-rs" }
+# Vendored so ZaloGTK can carry the conversation/group endpoints it needs.
+zca-rust = { path = "vendor/zca-rs" }
 
 gtk4 = { version = "0.10", features = ["v4_14"] }
 
@@ -22,6 +22,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Local message cache (system SQLite via pkg-config, no bundled copy)
 rusqlite = { version = "0.37", default-features = false }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+# Already used by zca-rs; reuse its image codecs for bounded avatar decoding.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+sha2 = "0.11"
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store"] }
 # v1_8 feature: ToolbarView/NavigationSplitView/SwitchRow (1.4), AboutDialog/
 # PreferencesDialog (1.5), ShortcutsDialog (1.8). System libadwaita is 1.10.

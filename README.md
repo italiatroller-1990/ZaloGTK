@@ -10,7 +10,7 @@ A lightweight, native Zalo client built with GTK4 and Rust.
 
 ## About
 
-ZaloGTK is a Zalo client written in Rust with GTK4 with the help of GLM 5.3 Flash (Through Mistral Vibe) and Mistral Medium 3.5 and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
+ZaloGTK is a Zalo client written in Rust with GTK4 with the help of AI and existing community research and libraries (see [Acknowledgements](#acknowledgements)).
 
 ## Aim
 
@@ -50,6 +50,13 @@ Early development. Working today:
   reconnection (2 s … 60 s, 8 tries per connection, cooldown restart), deduplicated
   against history pages and the cache
 - Unread counters and a sidebar search filter
+- Contact profile pictures with asynchronous loading, local thumbnail caching,
+  and initials when pictures are missing or unavailable
+- Offline browsing from the login window, including older saved history;
+  reconnect catch-up and history resume positions persist in SQLite
+- New Chat / New Group from the sidebar: look up a user by phone number, start
+  a direct chat or send a friend request, and create groups from the friend
+  list with an optional name and avatar
 - Delivery/read receipts on sent messages, message reactions (right-click picker),
   saved with the cache
 - Attachment downloads for videos, voice messages and files to `~/Downloads`
@@ -59,6 +66,11 @@ Early development. Working today:
   plain text `Ctrl+V` keeps working when the clipboard has no image. Pending
   images show a thumbnail strip above the composer and upload from memory
   with the same pipeline as picked files
+- Copied files and drag-and-drop attachments: files copied in a file manager
+  can be pasted into the composer, and files or screenshot textures can be
+  dropped anywhere on the window. Attachments are read asynchronously with
+  strict size limits; images receive a thumbnail while other file types use
+  a MIME-type icon
 - A native GNOME/libadwaita interface: adaptive `AdwNavigationSplitView`
   layout (sidebar collapses on narrow windows), `AdwHeaderBar`, `AdwAvatar`,
   `AdwToastOverlay` notifications, `AdwStatusPage` empty/error states, and

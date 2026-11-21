@@ -3643,11 +3643,14 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "gtk4",
+ "image",
  "keyring",
  "libadwaita",
  "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "zca-rust",
 ]
@@ -3727,7 +3730,6 @@ dependencies = [
 [[package]]
 name = "zca-rust"
 version = "0.1.0"
-source = "git+https://github.com/huydangg/zca-rs#42361df65d6cb2550f0652a367e8ad93ed53d501"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
