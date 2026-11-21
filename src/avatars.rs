@@ -205,7 +205,15 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut request = [0u8; 4096];
-            socket.read(&mut request).unwrap();
+            let mut received = 0;
+            while !request[..received]
+                .windows(4)
+                .any(|bytes| bytes == b"\r\n\r\n")
+            {
+                let read = socket.read(&mut request[received..]).unwrap();
+                assert!(read > 0, "incomplete HTTP request headers");
+                received += read;
+            }
             write!(
                 socket,
                 "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
