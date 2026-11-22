@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Build & test (Fedora)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and GTK dependencies
+        run: |
+          dnf install -y rust cargo clippy rustfmt \
+            gtk4-devel libadwaita-devel sqlite-devel \
+            libsecret-devel gcc python3 xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Flatpak sources match Cargo.lock
+        run: python3 flatpak/generate-cargo-sources.py --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests with a GTK display and session bus
+        env:
+          ZALOGTK_REQUIRE_GUI_TESTS: "1"
+          GSK_RENDERER: cairo
+        run: dbus-run-session -- xvfb-run -a cargo test --offline
+      - name: Vendored client protocol tests
+        run: cargo test --manifest-path vendor/zca-rs/Cargo.toml
+      - name: Release build
+        run: cargo build --release --locked
+
+  flatpak:
+    name: Flatpak build (GNOME 50)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Flatpak builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+      - name: Check Cargo sources
+        run: python3 flatpak/generate-cargo-sources.py --check
+      - name: Build the manifest
+        run: flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --repo=flatpak-repo flatpak-build flatpak/io.github.zalogtk.json
+      - name: Create test bundle
+        run: flatpak build-bundle flatpak-repo ZaloGTK-0.1.1.flatpak io.github.zalogtk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZaloGTK-0.1.1-flatpak
+          path: ZaloGTK-0.1.1.flatpak

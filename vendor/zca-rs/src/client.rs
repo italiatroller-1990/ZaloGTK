@@ -63,7 +63,9 @@ pub struct Client {
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Client").field("uid", &self.inner.session.uid).finish_non_exhaustive()
+        f.debug_struct("Client")
+            .field("uid", &self.inner.session.uid)
+            .finish_non_exhaustive()
     }
 }
 
@@ -84,14 +86,29 @@ impl Client {
     pub async fn from_credentials(creds: Credentials) -> Result<Client> {
         let http = Http::new(&creds.user_agent, creds.cookies.clone())?;
         let session = session::login_cookie(&http, &creds).await?;
-        Ok(Client { inner: Arc::new(Inner { http, session, imei: creds.imei, user_agent: creds.user_agent, language: creds.language, listener: Mutex::new(None), file_waiters: Arc::default() }) })
+        Ok(Client {
+            inner: Arc::new(Inner {
+                http,
+                session,
+                imei: creds.imei,
+                user_agent: creds.user_agent,
+                language: creds.language,
+                listener: Mutex::new(None),
+                file_waiters: Arc::default(),
+            }),
+        })
     }
 
     /// The credentials as they are now, with the cookies the server refreshed during this
     /// session. Save these after logging in to keep the session alive.
     pub fn credentials(&self) -> Result<Credentials> {
         let i = &self.inner;
-        Ok(Credentials { imei: i.imei.clone(), user_agent: i.user_agent.clone(), language: i.language.clone(), cookies: i.http.cookies()? })
+        Ok(Credentials {
+            imei: i.imei.clone(),
+            user_agent: i.user_agent.clone(),
+            language: i.language.clone(),
+            cookies: i.http.cookies()?,
+        })
     }
 
     /// The logged-in account's uid.
@@ -127,8 +144,16 @@ impl Client {
     /// this client is stopped.
     pub fn listen_with(&self, opts: ListenOptions) -> Result<Listener> {
         let i = &self.inner;
-        let (listener, cmds) = ws::spawn(&i.http, &i.session, &i.user_agent, opts, i.file_waiters.clone())?;
-        *i.listener.lock().map_err(|_| Error::protocol("listener lock poisoned"))? = Some(cmds);
+        let (listener, cmds) = ws::spawn(
+            &i.http,
+            &i.session,
+            &i.user_agent,
+            opts,
+            i.file_waiters.clone(),
+        )?;
+        *i.listener
+            .lock()
+            .map_err(|_| Error::protocol("listener lock poisoned"))? = Some(cmds);
         Ok(listener)
     }
 
@@ -137,9 +162,57 @@ impl Client {
     /// arrives on the listener as [`Event::History`](crate::Event::History). Err
     /// [`Error::NotListening`] when no listener runs.
     pub async fn history(&self, thread_type: ThreadType, last_id: Option<&str>) -> Result<()> {
-        let tx = self.inner.listener.lock().map_err(|_| Error::protocol("listener lock poisoned"))?.clone();
+        let tx = self
+            .inner
+            .listener
+            .lock()
+            .map_err(|_| Error::protocol("listener lock poisoned"))?
+            .clone();
         tx.ok_or(Error::NotListening)?
-            .send(Cmd::RequestOld { thread_type, last_id: last_id.map(String::from) })
+            .send(Cmd::RequestOld {
+                thread_type,
+                last_id: last_id.map(String::from),
+                request_id: None,
+            })
+            .await
+            .map_err(|_| Error::NotListening)
+    }
+
+    /// Request history with a local token. One request per type may be pending.
+    /// After a timeout, call `reset_history_connection` before issuing another:
+    /// no assumption is made about the server echoing request IDs.
+    pub async fn history_tracked(
+        &self,
+        thread_type: ThreadType,
+        last_id: Option<&str>,
+        request_id: u64,
+    ) -> Result<()> {
+        let tx = self
+            .inner
+            .listener
+            .lock()
+            .map_err(|_| Error::protocol("listener lock poisoned"))?
+            .clone();
+        tx.ok_or(Error::NotListening)?
+            .send(Cmd::RequestOld {
+                thread_type,
+                last_id: last_id.map(String::from),
+                request_id: Some(request_id),
+            })
+            .await
+            .map_err(|_| Error::NotListening)
+    }
+
+    /// Replace the transport so delayed responses cannot satisfy newer requests.
+    pub async fn reset_history_connection(&self) -> Result<()> {
+        let tx = self
+            .inner
+            .listener
+            .lock()
+            .map_err(|_| Error::protocol("listener lock poisoned"))?
+            .clone();
+        tx.ok_or(Error::NotListening)?
+            .send(Cmd::ResetConnection)
             .await
             .map_err(|_| Error::NotListening)
     }
@@ -151,66 +224,152 @@ impl Client {
     }
 
     fn sent(data: Value, client_id: i64) -> SentMessage {
-        SentMessage { msg_id: id_of(&data["msgId"]), client_id, raw: data }
+        SentMessage {
+            msg_id: id_of(&data["msgId"]),
+            client_id,
+            raw: data,
+        }
     }
 
     /// Send a text message. `thread_id` is the other person's uid, or the group id for
     /// [`ThreadType::Group`].
-    pub async fn send_text(&self, thread_id: &str, thread_type: ThreadType, text: &str) -> Result<SentMessage> {
-        self.send_message(thread_id, thread_type, text, None, &[]).await
+    pub async fn send_text(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        text: &str,
+    ) -> Result<SentMessage> {
+        self.send_message(thread_id, thread_type, text, None, &[])
+            .await
     }
 
     /// Answer `quote` (a [`ZaloRef`], see [`ZaloMessage::reference`](crate::ZaloMessage::reference))
     /// with a text, as a quote card.
-    pub async fn send_quote(&self, thread_id: &str, thread_type: ThreadType, text: &str, quote: &ZaloRef) -> Result<SentMessage> {
-        self.send_message(thread_id, thread_type, text, Some(quote), &[]).await
+    pub async fn send_quote(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        text: &str,
+        quote: &ZaloRef,
+    ) -> Result<SentMessage> {
+        self.send_message(thread_id, thread_type, text, Some(quote), &[])
+            .await
     }
 
     /// Send a group text that tags people (DMs carry no mentions: they are ignored there).
-    pub async fn send_mention(&self, thread_id: &str, thread_type: ThreadType, text: &str, mentions: &[Mention]) -> Result<SentMessage> {
-        self.send_message(thread_id, thread_type, text, None, mentions).await
+    pub async fn send_mention(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        text: &str,
+        mentions: &[Mention],
+    ) -> Result<SentMessage> {
+        self.send_message(thread_id, thread_type, text, None, mentions)
+            .await
     }
 
     /// Send a text, optionally as a quote and/or with mentions (zca-js `sendMessage`).
-    pub async fn send_message(&self, thread_id: &str, thread_type: ThreadType, text: &str, quote: Option<&ZaloRef>, mentions: &[Mention]) -> Result<SentMessage> {
+    pub async fn send_message(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        text: &str,
+        quote: Option<&ZaloRef>,
+        mentions: &[Mention],
+    ) -> Result<SentMessage> {
         let client_id = now_ms();
-        let planned = api::plan_text(&self.inner.imei, thread_id, thread_type, text, client_id, quote, mentions);
+        let planned = api::plan_text(
+            &self.inner.imei,
+            thread_id,
+            thread_type,
+            text,
+            client_id,
+            quote,
+            mentions,
+        );
         Ok(Self::sent(self.run(&planned).await?, client_id))
     }
 
     /// Zalo's own forward of a text to another chat (zca-js `forwardMessage`; it carries text only).
-    pub async fn forward(&self, to_thread_id: &str, thread_type: ThreadType, text: &str) -> Result<SentMessage> {
+    pub async fn forward(
+        &self,
+        to_thread_id: &str,
+        thread_type: ThreadType,
+        text: &str,
+    ) -> Result<SentMessage> {
         let client_id = now_ms();
-        let planned = api::plan_forward(&self.inner.imei, to_thread_id, thread_type, text, client_id);
+        let planned =
+            api::plan_forward(&self.inner.imei, to_thread_id, thread_type, text, client_id);
         let data = self.run(&planned).await?;
         let msg_id = api::forward_result(&data)?;
-        Ok(SentMessage { msg_id, client_id, raw: data })
+        Ok(SentMessage {
+            msg_id,
+            client_id,
+            raw: data,
+        })
     }
 
     /// Recall (zca-js `undo`) one of our own messages for everyone; `msg_id` and `cli_msg_id`
     /// are its global and client ids.
-    pub async fn undo(&self, thread_id: &str, thread_type: ThreadType, msg_id: &str, cli_msg_id: &str) -> Result<()> {
-        let planned = api::plan_undo(&self.inner.imei, thread_id, thread_type, msg_id, cli_msg_id, now_ms());
+    pub async fn undo(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Result<()> {
+        let planned = api::plan_undo(
+            &self.inner.imei,
+            thread_id,
+            thread_type,
+            msg_id,
+            cli_msg_id,
+            now_ms(),
+        );
         self.run(&planned).await.map(|_| ())
     }
 
     /// React to a message (zca-js `addReaction`); [`ReactionIcon::None`] takes our reaction
     /// back. Only the icons of [`ReactionIcon::panel`] can be sent.
-    pub async fn add_reaction(&self, thread_id: &str, thread_type: ThreadType, msg_id: &str, cli_msg_id: &str, icon: &ReactionIcon) -> Result<()> {
+    pub async fn add_reaction(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        msg_id: &str,
+        cli_msg_id: &str,
+        icon: &ReactionIcon,
+    ) -> Result<()> {
         if matches!(icon, ReactionIcon::Other(_)) {
-            return Err(Error::invalid("only the icons of the reaction panel can be sent"));
+            return Err(Error::invalid(
+                "only the icons of the reaction panel can be sent",
+            ));
         }
         let (Ok(g), Ok(c)) = (msg_id.parse::<u64>(), cli_msg_id.parse::<u64>()) else {
             return Err(Error::invalid("bad message id"));
         };
-        let planned = api::plan_reaction(&self.inner.imei, thread_id, thread_type, g, c, icon.code(), icon.r_type(), now_ms());
+        let planned = api::plan_reaction(
+            &self.inner.imei,
+            thread_id,
+            thread_type,
+            g,
+            c,
+            icon.code(),
+            icon.r_type(),
+            now_ms(),
+        );
         self.run(&planned).await.map(|_| ())
     }
 
     /// Send a sticker (zca-js `sendSticker`): needs `id`, `cate_id` and `kind` of the [`Sticker`].
-    pub async fn send_sticker(&self, thread_id: &str, thread_type: ThreadType, sticker: &Sticker) -> Result<SentMessage> {
+    pub async fn send_sticker(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        sticker: &Sticker,
+    ) -> Result<SentMessage> {
         let client_id = now_ms();
-        let planned = sticker::plan_send(&self.inner.imei, thread_id, thread_type, sticker, client_id)?;
+        let planned =
+            sticker::plan_send(&self.inner.imei, thread_id, thread_type, sticker, client_id)?;
         Ok(Self::sent(self.run(&planned).await?, client_id))
     }
 
@@ -224,45 +383,92 @@ impl Client {
 
     fn upload_ctx<'a>(&'a self, limits: &'a ShareLimits) -> upload::Ctx<'a> {
         let i = &self.inner;
-        upload::Ctx { http: &i.http, session: &i.session, imei: &i.imei, limits, waiters: &i.file_waiters }
+        upload::Ctx {
+            http: &i.http,
+            session: &i.session,
+            imei: &i.imei,
+            limits,
+            waiters: &i.file_waiters,
+        }
     }
 
     /// Whether a listener is running to hear Zalo's "file done" frames.
     fn listening(&self) -> bool {
-        self.inner.listener.lock().ok().and_then(|g| g.as_ref().map(|tx| !tx.is_closed())).unwrap_or(false)
+        self.inner
+            .listener
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|tx| !tx.is_closed()))
+            .unwrap_or(false)
     }
 
     /// Send a photo (`jpg`, `jpeg`, `png` or `webp`) with `caption` as its description (may be
     /// empty). Refused before any upload when it is over [`Client::share_limits`].
-    pub async fn send_image(&self, thread_id: &str, thread_type: ThreadType, image: Upload, caption: &str) -> Result<SentAttachment> {
+    pub async fn send_image(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        image: Upload,
+        caption: &str,
+    ) -> Result<SentAttachment> {
         let limits = self.share_limits()?;
-        self.upload_ctx(&limits).send_image(thread_id, thread_type, image, caption).await
+        self.upload_ctx(&limits)
+            .send_image(thread_id, thread_type, image, caption)
+            .await
     }
 
     /// Send a file of any kind. Zalo says where it stored the file on the websocket, so the
     /// listener must be running ([`Client::listen`]) or this is [`Error::NotListening`]. A
     /// `caption` is sent as a text message of its own, just before the file (as zca-js does).
-    pub async fn send_file(&self, thread_id: &str, thread_type: ThreadType, file: Upload, caption: &str) -> Result<SentAttachment> {
+    pub async fn send_file(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        file: Upload,
+        caption: &str,
+    ) -> Result<SentAttachment> {
         let limits = self.share_limits()?;
         if !self.listening() {
             return Err(Error::NotListening);
         }
-        self.upload_ctx(&limits).send_file(thread_id, thread_type, file, caption).await
+        self.upload_ctx(&limits)
+            .send_file(thread_id, thread_type, file, caption)
+            .await
     }
 
     /// Send a `.gif`. A `caption` is sent as a text message of its own, just before the GIF.
-    pub async fn send_gif(&self, thread_id: &str, thread_type: ThreadType, gif: Upload, caption: &str) -> Result<SentAttachment> {
+    pub async fn send_gif(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        gif: Upload,
+        caption: &str,
+    ) -> Result<SentAttachment> {
         let limits = self.share_limits()?;
-        self.upload_ctx(&limits).send_gif(thread_id, thread_type, gif, caption).await
+        self.upload_ctx(&limits)
+            .send_gif(thread_id, thread_type, gif, caption)
+            .await
     }
 
     /// Send `source` the way zca-js picks by extension: `.gif` as a GIF, `jpg` / `jpeg` / `png` /
     /// `webp` as a photo, anything else as a file (which needs the listener, see [`Client::send_file`]).
-    pub async fn send_attachment(&self, thread_id: &str, thread_type: ThreadType, source: Upload, caption: &str) -> Result<SentAttachment> {
+    pub async fn send_attachment(
+        &self,
+        thread_id: &str,
+        thread_type: ThreadType,
+        source: Upload,
+        caption: &str,
+    ) -> Result<SentAttachment> {
         match UploadKind::of_extension(&source.name_and_extension()?.1) {
-            UploadKind::Image => self.send_image(thread_id, thread_type, source, caption).await,
+            UploadKind::Image => {
+                self.send_image(thread_id, thread_type, source, caption)
+                    .await
+            }
             UploadKind::Gif => self.send_gif(thread_id, thread_type, source, caption).await,
-            _ => self.send_file(thread_id, thread_type, source, caption).await,
+            _ => {
+                self.send_file(thread_id, thread_type, source, caption)
+                    .await
+            }
         }
     }
 
@@ -270,7 +476,13 @@ impl Client {
 
     /// The stickers `keyword` suggests, with their details (at most [`sticker::SEARCH_MAX`]).
     pub async fn search_stickers(&self, keyword: &str) -> Result<Vec<Sticker>> {
-        sticker::search(&self.inner.http, &self.inner.session, &self.inner.imei, keyword).await
+        sticker::search(
+            &self.inner.http,
+            &self.inner.session,
+            &self.inner.imei,
+            keyword,
+        )
+        .await
     }
 
     /// The details of one sticker; `None` when Zalo has no sendable sticker with that id.
@@ -364,7 +576,11 @@ impl Client {
 
     /// The members of a group that have a name: from the group info, then from `known`
     /// (uid -> name, say the friends), then looked up. Nameless members are left out.
-    pub async fn group_members(&self, group_id: &str, known: &HashMap<String, String>) -> Result<Vec<Member>> {
+    pub async fn group_members(
+        &self,
+        group_id: &str,
+        known: &HashMap<String, String>,
+    ) -> Result<Vec<Member>> {
         api::group_members(&self.inner.http, &self.inner.session, group_id, known).await
     }
 }
@@ -375,31 +591,84 @@ mod tests {
 
     /// A client with a made-up session: enough to check what is refused before any request is made.
     fn offline_client() -> Client {
-        let session = Session { uid: "1".into(), secret_key: String::new(), ws_urls: vec![], service_map: Value::Null, settings: Value::Null };
+        let session = Session {
+            uid: "1".into(),
+            secret_key: String::new(),
+            ws_urls: vec![],
+            service_map: Value::Null,
+            settings: Value::Null,
+        };
         let http = Http::new(DEFAULT_USER_AGENT, CookieJar::new()).unwrap();
-        Client { inner: Arc::new(Inner { http, session, imei: "IMEI".into(), user_agent: DEFAULT_USER_AGENT.into(), language: "vi".into(), listener: Mutex::new(None), file_waiters: Arc::default() }) }
+        Client {
+            inner: Arc::new(Inner {
+                http,
+                session,
+                imei: "IMEI".into(),
+                user_agent: DEFAULT_USER_AGENT.into(),
+                language: "vi".into(),
+                listener: Mutex::new(None),
+                file_waiters: Arc::default(),
+            }),
+        }
     }
 
     #[tokio::test]
     async fn bad_requests_are_refused_before_the_network() {
         let c = offline_client();
-        assert_eq!((c.uid(), c.imei(), c.ws_endpoints().len()), ("1", "IMEI", 0));
+        assert_eq!(
+            (c.uid(), c.imei(), c.ws_endpoints().len()),
+            ("1", "IMEI", 0)
+        );
         let invalid = |e: Error| matches!(e, Error::Invalid(_));
         // ids that are not numbers, and icons outside the panel, cannot be sent as reactions
         let heart = ReactionIcon::Heart;
-        assert!(invalid(c.add_reaction("42", ThreadType::User, "x", "1", &heart).await.unwrap_err()));
-        assert!(invalid(c.add_reaction("42", ThreadType::User, "1", "1", &ReactionIcon::Other("/-ok".into())).await.unwrap_err()));
+        assert!(invalid(
+            c.add_reaction("42", ThreadType::User, "x", "1", &heart)
+                .await
+                .unwrap_err()
+        ));
+        assert!(invalid(
+            c.add_reaction(
+                "42",
+                ThreadType::User,
+                "1",
+                "1",
+                &ReactionIcon::Other("/-ok".into())
+            )
+            .await
+            .unwrap_err()
+        ));
         // a sticker needs its id and type
-        assert!(invalid(c.send_sticker("42", ThreadType::User, &Sticker::default()).await.unwrap_err()));
+        assert!(invalid(
+            c.send_sticker("42", ThreadType::User, &Sticker::default())
+                .await
+                .unwrap_err()
+        ));
         assert!(invalid(c.search_stickers("  ").await.unwrap_err()));
     }
 
     /// A client whose login settings carry `sharefile` limits (1 MB, 4-byte chunks, no `exe`).
     fn sharing_client() -> Client {
         let settings = serde_json::json!({"features": {"sharefile": {"max_file": 20, "max_size_share_file_v3": 1, "chunk_size_file": 4, "restricted_ext_file": ["exe"]}}});
-        let session = Session { uid: "1".into(), secret_key: String::new(), ws_urls: vec![], service_map: Value::Null, settings };
+        let session = Session {
+            uid: "1".into(),
+            secret_key: String::new(),
+            ws_urls: vec![],
+            service_map: Value::Null,
+            settings,
+        };
         let http = Http::new(DEFAULT_USER_AGENT, CookieJar::new()).unwrap();
-        Client { inner: Arc::new(Inner { http, session, imei: "IMEI".into(), user_agent: DEFAULT_USER_AGENT.into(), language: "vi".into(), listener: Mutex::new(None), file_waiters: Arc::default() }) }
+        Client {
+            inner: Arc::new(Inner {
+                http,
+                session,
+                imei: "IMEI".into(),
+                user_agent: DEFAULT_USER_AGENT.into(),
+                language: "vi".into(),
+                listener: Mutex::new(None),
+                file_waiters: Arc::default(),
+            }),
+        }
     }
 
     #[tokio::test]
@@ -408,28 +677,99 @@ mod tests {
         // no sharefile settings: nothing can be checked, so nothing is sent
         let c = offline_client();
         assert!(matches!(c.share_limits(), Err(Error::Protocol(_))));
-        assert!(matches!(c.send_image("42", ThreadType::User, png("a.png"), "").await, Err(Error::Protocol(_))));
+        assert!(matches!(
+            c.send_image("42", ThreadType::User, png("a.png"), "").await,
+            Err(Error::Protocol(_))
+        ));
 
         let c = sharing_client();
         assert_eq!(c.share_limits().unwrap().max_bytes(), 1024 * 1024);
         let invalid = |e: Error| matches!(e, Error::Invalid(_));
         let over = || Upload::bytes("big.bin", vec![0u8; 1024 * 1024 + 1]);
-        assert!(invalid(c.send_image("42", ThreadType::User, Upload::bytes("big.png", vec![0u8; 1024 * 1024 + 1]), "").await.unwrap_err()));
-        assert!(invalid(c.send_image("42", ThreadType::User, Upload::bytes("a.pdf", vec![1]), "").await.unwrap_err()), "not an image");
-        assert!(invalid(c.send_image("", ThreadType::User, png("a.png"), "").await.unwrap_err()), "no thread");
-        assert!(invalid(c.send_gif("42", ThreadType::Group, png("a.png"), "").await.unwrap_err()), "not a gif");
-        assert!(invalid(c.send_gif("42", ThreadType::Group, Upload::bytes("big.gif", vec![0u8; 1024 * 1024 + 1]), "").await.unwrap_err()));
+        assert!(invalid(
+            c.send_image(
+                "42",
+                ThreadType::User,
+                Upload::bytes("big.png", vec![0u8; 1024 * 1024 + 1]),
+                ""
+            )
+            .await
+            .unwrap_err()
+        ));
+        assert!(
+            invalid(
+                c.send_image("42", ThreadType::User, Upload::bytes("a.pdf", vec![1]), "")
+                    .await
+                    .unwrap_err()
+            ),
+            "not an image"
+        );
+        assert!(
+            invalid(
+                c.send_image("", ThreadType::User, png("a.png"), "")
+                    .await
+                    .unwrap_err()
+            ),
+            "no thread"
+        );
+        assert!(
+            invalid(
+                c.send_gif("42", ThreadType::Group, png("a.png"), "")
+                    .await
+                    .unwrap_err()
+            ),
+            "not a gif"
+        );
+        assert!(invalid(
+            c.send_gif(
+                "42",
+                ThreadType::Group,
+                Upload::bytes("big.gif", vec![0u8; 1024 * 1024 + 1]),
+                ""
+            )
+            .await
+            .unwrap_err()
+        ));
         // a file needs the listener first; the size and blacklist checks follow before anything is uploaded
-        assert!(matches!(c.send_file("42", ThreadType::User, over(), "").await, Err(Error::NotListening)));
-        assert!(matches!(c.send_attachment("42", ThreadType::User, over(), "").await, Err(Error::NotListening)));
+        assert!(matches!(
+            c.send_file("42", ThreadType::User, over(), "").await,
+            Err(Error::NotListening)
+        ));
+        assert!(matches!(
+            c.send_attachment("42", ThreadType::User, over(), "").await,
+            Err(Error::NotListening)
+        ));
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         *c.inner.listener.lock().unwrap() = Some(tx);
         assert!(c.listening());
-        let e = c.send_file("42", ThreadType::User, over(), "").await.unwrap_err();
-        assert_eq!(e.to_string(), "File big.bin size exceed maximum size of 1MB");
-        let e = c.send_attachment("42", ThreadType::User, Upload::bytes("run.EXE", vec![1]), "").await.unwrap_err();
+        let e = c
+            .send_file("42", ThreadType::User, over(), "")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "File big.bin size exceed maximum size of 1MB"
+        );
+        let e = c
+            .send_attachment(
+                "42",
+                ThreadType::User,
+                Upload::bytes("run.EXE", vec![1]),
+                "",
+            )
+            .await
+            .unwrap_err();
         assert_eq!(e.to_string(), "File extension \"exe\" is not allowed");
-        assert!(invalid(c.send_file("42", ThreadType::User, Upload::path("/no/such/file.bin"), "").await.unwrap_err()));
+        assert!(invalid(
+            c.send_file(
+                "42",
+                ThreadType::User,
+                Upload::path("/no/such/file.bin"),
+                ""
+            )
+            .await
+            .unwrap_err()
+        ));
         // a listener that has ended does not count
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         *c.inner.listener.lock().unwrap() = Some(tx);
@@ -440,15 +780,28 @@ mod tests {
     #[tokio::test]
     async fn history_needs_a_listener_and_a_listener_needs_endpoints() {
         let c = offline_client();
-        assert!(matches!(c.history(ThreadType::User, None).await, Err(Error::NotListening)));
-        assert!(matches!(c.listen(), Err(Error::Protocol(_))), "no websocket endpoints");
+        assert!(matches!(
+            c.history(ThreadType::User, None).await,
+            Err(Error::NotListening)
+        ));
+        assert!(
+            matches!(c.listen(), Err(Error::Protocol(_))),
+            "no websocket endpoints"
+        );
     }
 
     #[test]
     fn credentials_keep_the_session_identity_and_never_print_secrets() {
         let c = offline_client();
         let creds = c.credentials().unwrap();
-        assert_eq!((creds.imei.as_str(), creds.user_agent.as_str(), creds.language.as_str()), ("IMEI", DEFAULT_USER_AGENT, "vi"));
+        assert_eq!(
+            (
+                creds.imei.as_str(),
+                creds.user_agent.as_str(),
+                creds.language.as_str()
+            ),
+            ("IMEI", DEFAULT_USER_AGENT, "vi")
+        );
         assert_eq!(format!("{c:?}"), "Client { uid: \"1\", .. }");
     }
 }

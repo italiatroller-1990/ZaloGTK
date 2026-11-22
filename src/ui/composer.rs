@@ -18,72 +18,65 @@ use super::{pending_ui, AppState};
 pub(crate) fn send_current(me: &Rc<RefCell<AppState>>) {
     let payload = {
         let mut s = me.borrow_mut();
-        let Some(main) = &s.main else { return };
-        let Some(selected) = s.selected.clone() else {
+        let Some(client) = s.client.clone() else {
             return;
         };
-        let Some(t) = s.threads.get(&selected) else {
+        let Some(tid) = s.selected.clone() else {
             return;
         };
-        let text = main.entry.text().to_string();
-        let entry = main.entry.clone();
-        let reply_banner = main.reply_banner.clone();
-        let client = s.client.clone();
-        let own_uid = s.own_uid.clone();
-        let tx = s.tx.clone();
-        let rt = s.rt.clone();
-        let ttype = t.thread_type;
-        let reply_to = s.replying_to.take();
-        if reply_to.is_some() {
-            reply_banner.set_visible(false);
-        }
-        // Snapshot the pending attachments and mark them uploading, so a
-        // double Enter cannot start the same upload twice.
-        let pending: Vec<(u64, String, Vec<u8>)> = s
+        let Some(ttype) = s.threads.get(&tid).map(|t| t.thread_type) else {
+            return;
+        };
+        s.save_composer_draft();
+        let composer = s.composers.entry(tid.clone()).or_default();
+        let send = match composer.begin_send(&tid) {
+            Ok(send) => send,
+            Err(error) => {
+                s.set_status(&error);
+                return;
+            }
+        };
+        let pending: Vec<_> = composer
             .pending
             .unsent_ids()
             .into_iter()
             .filter_map(|id| {
-                let (name, bytes) = {
-                    let att = s.pending.get(id)?;
-                    (att.name.clone(), att.bytes.clone())
-                };
-                s.pending.set_state(id, PendingState::Uploading);
-                Some((id, name, bytes))
+                let attachment = composer.pending.get(id)?;
+                let result = (id, attachment.name.clone(), attachment.bytes.clone());
+                composer.pending.set_state(id, PendingState::Uploading);
+                Some(result)
             })
             .collect();
         (
-            entry, selected, ttype, text, tx, rt, client, own_uid, reply_to, pending,
+            tid,
+            ttype,
+            s.tx.clone(),
+            s.rt.clone(),
+            client,
+            s.own_uid.clone(),
+            send,
+            pending,
         )
     };
-    let (_entry, tid, ttype, text, tx, rt, client, own_uid, reply_to, pending) = payload;
-    let has_text = !text.trim().is_empty();
-    if !has_text && pending.is_empty() {
-        return;
-    }
-    // Don't clear the entry yet: only clear after a successful send so a
-    // failure doesn't destroy the draft.
-    let Some(client) = client else { return };
-    if !pending.is_empty() {
-        pending_ui::render_pending(me);
-    }
-    // Pending clipboard images go through the same upload pipeline as
-    // picked files, straight from memory (no temporary files).
+    let (tid, ttype, tx, rt, client, own_uid, send, pending) = payload;
+    pending_ui::render_pending(me);
     for (id, name, bytes) in pending {
         let client = client.clone();
         let tx = tx.clone();
         let tid = tid.clone();
         rt.spawn(async move {
-            let upload = zca_rust::Upload::bytes(name, bytes);
+            let upload = zca_rust::Upload::bytes(name, bytes.to_vec());
             match client.send_attachment(&tid, ttype, upload, "").await {
                 Ok(sent) => {
                     let _ = tx.unbounded_send(UiEvent::AttachmentSent {
+                        thread_id: tid,
                         id,
                         file_name: sent.file_name,
                     });
                 }
                 Err(e) => {
                     let _ = tx.unbounded_send(UiEvent::AttachmentSendFailed {
+                        thread_id: tid,
                         id,
                         reason: e.to_string(),
                     });
@@ -91,9 +84,10 @@ pub(crate) fn send_current(me: &Rc<RefCell<AppState>>) {
             }
         });
     }
-    if !has_text {
-        return;
-    }
+    let Some(send) = send else { return };
+    let text = send.text;
+    let reply_to = send.reply;
+    let send_id = send.id;
     rt.spawn(async move {
         let send_result = match reply_to.as_ref() {
             Some(target) => {
@@ -106,7 +100,10 @@ pub(crate) fn send_current(me: &Rc<RefCell<AppState>>) {
         match send_result {
             Ok(sent) => {
                 // Clear the composer only now that the send succeeded.
-                let _ = tx.unbounded_send(UiEvent::SendSucceeded { text: text.clone() });
+                let _ = tx.unbounded_send(UiEvent::SendSucceeded {
+                    thread_id: tid.clone(),
+                    send_id,
+                });
                 // Show our own message right away; the server echo dedupes
                 // against it in the ingest path (same msg id). Without an
                 // id we wait for the echo.
@@ -146,10 +143,51 @@ pub(crate) fn send_current(me: &Rc<RefCell<AppState>>) {
             Err(e) => {
                 // Restore the draft if the user hasn't typed anything newer.
                 let _ = tx.unbounded_send(UiEvent::SendFailed {
-                    draft: text,
+                    thread_id: tid,
+                    send_id,
                     reason: e.to_string(),
                 });
             }
         }
     });
+}
+
+impl AppState {
+    pub(super) fn composer_sender(&self) -> Option<crate::session_scope::Sender> {
+        self.selected.as_ref().map(|tid| self.tx.for_thread(tid))
+    }
+
+    pub(super) fn save_composer_draft(&mut self) {
+        if let (Some(tid), Some(main)) = (&self.selected, &self.main) {
+            self.composers
+                .entry(tid.clone())
+                .or_default()
+                .set_draft(main.entry.text().to_string());
+        }
+    }
+
+    pub(super) fn restore_composer(&self) {
+        let Some(main) = &self.main else { return };
+        let composer = self
+            .selected
+            .as_ref()
+            .and_then(|tid| self.composers.get(tid));
+        let draft = composer.map(|c| c.draft.as_str()).unwrap_or("");
+        self.restoring_composer.set(true);
+        if main.entry.text() != draft {
+            main.entry.set_text(draft);
+        }
+        self.restoring_composer.set(false);
+        if let Some(reply) = composer.and_then(|c| c.reply.as_ref()) {
+            let sender = if reply.is_self { "You" } else { &reply.d_name };
+            main.reply_label.set_text(&format!(
+                "Replying to {sender}: {}",
+                super::preview_text(&reply.content, reply.is_self)
+            ));
+            main.reply_banner.set_visible(true);
+        } else {
+            main.reply_banner.set_visible(false);
+        }
+        pending_ui::render_pending_state(self);
+    }
 }

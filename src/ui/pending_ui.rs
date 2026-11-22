@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{glib, Align, Box, Button, Orientation, Overflow, Picture, Spinner, Widget};
+use gtk4::{Align, Box, Button, Orientation, Overflow, Picture, Spinner, Widget};
 
 use crate::event::UiEvent;
 use crate::pending::{self, PendingAttachment, PendingState};
@@ -13,18 +13,73 @@ use super::AppState;
 
 /// Rebuild the pending-attachment strip above the composer from state.
 pub(crate) fn render_pending(me: &Rc<RefCell<AppState>>) {
-    let s = me.borrow();
+    render_pending_state(&me.borrow());
+}
+
+pub(super) fn render_pending_state(s: &AppState) {
     let Some(main) = &s.main else { return };
-    let container = main.pending_box.clone();
-    let scroll = main.pending_scroll.clone();
+    let container = &main.pending_box;
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
-    for att in s.pending.items() {
-        let texture = s.pending_textures.get(&att.id);
-        container.append(&pending_item_widget(att, texture, &s.tx));
+    let Some(tid) = &s.selected else {
+        main.pending_scroll.set_visible(false);
+        return;
+    };
+    let composer = s.composers.get(tid);
+    if let Some(composer) = composer {
+        for att in composer.pending.items() {
+            container.append(&pending_item_widget(
+                att,
+                composer.previews.get(&att.id),
+                tid,
+                &s.tx,
+            ));
+        }
     }
-    scroll.set_visible(!s.pending.is_empty());
+    main.pending_scroll
+        .set_visible(composer.is_some_and(|c| !c.pending.is_empty()));
+}
+
+pub(super) fn reload_previews(st: &AppState) {
+    for (thread_id, composer) in &st.composers {
+        for attachment in
+            composer.pending.items().iter().filter(|a| {
+                pending::is_image_mime(&a.mime) && !composer.previews.contains_key(&a.id)
+            })
+        {
+            let (thread_id, id, bytes, tx) = (
+                thread_id.clone(),
+                attachment.id,
+                attachment.bytes.clone(),
+                st.tx.clone(),
+            );
+            st.rt.spawn(async move {
+                match crate::image_decode::on_worker(
+                    bytes,
+                    crate::image_decode::PREVIEW,
+                    tx.scope.clone(),
+                )
+                .await
+                {
+                    Ok(pixels) => {
+                        let _ = tx.unbounded_send(UiEvent::PreviewLoaded {
+                            thread_id,
+                            id,
+                            pixels,
+                        });
+                    }
+                    Err(reason) => {
+                        let _ = tx.unbounded_send(UiEvent::PreviewFailed {
+                            thread_id,
+                            id,
+                            reason,
+                        });
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// Stage a clipboard/dropped attachment: enforce Zalo's share limits, add it
@@ -32,11 +87,29 @@ pub(crate) fn render_pending(me: &Rc<RefCell<AppState>>) {
 /// whether the pending strip needs re-rendering.
 pub(crate) fn add_pending_attachment(
     st: &mut AppState,
+    thread_id: Option<String>,
     name: String,
     mime: String,
     bytes: Vec<u8>,
     max_bytes: u64,
 ) -> bool {
+    let pending_count: usize = st.composers.values().map(|c| c.pending.items().len()).sum();
+    if pending_count >= 100 {
+        st.set_status("At most 100 attachments can be pending across all conversations");
+        return false;
+    }
+    let pending_bytes: usize = st
+        .composers
+        .values()
+        .flat_map(|c| c.pending.items())
+        .map(|a| a.bytes.len())
+        .sum();
+    if pending_bytes.saturating_add(bytes.len()) > pending::MAX_PENDING_FILE_BYTES as usize {
+        st.set_status(
+            "Pending attachments exceed the 256 MiB memory budget; send or remove some files first",
+        );
+        return false;
+    }
     // Refuse early when Zalo's share limits would reject the size.
     if let Some(client) = &st.client {
         if let Ok(limits) = client.share_limits() {
@@ -50,20 +123,49 @@ pub(crate) fn add_pending_attachment(
             }
         }
     }
+    let Some(tid) = thread_id.or_else(|| st.selected.clone()) else {
+        st.set_status("Select a conversation before attaching a file");
+        return false;
+    };
+    let composer = st.composers.entry(tid.clone()).or_default();
     let is_image = pending::is_image_mime(&mime);
-    match st.pending.add(name, mime, bytes, max_bytes) {
+    match composer.pending.add(name, mime, bytes, max_bytes) {
         Ok(id) => {
-            // Decode the preview texture once, keep it with the item.
             if is_image {
-                if let Some(att) = st.pending.get(id) {
-                    if let Ok(tex) =
-                        gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(att.bytes.clone()))
+                let bytes = composer
+                    .pending
+                    .get(id)
+                    .expect("new attachment")
+                    .bytes
+                    .clone();
+                let tx = st.tx.clone();
+                let thread_id = tid.clone();
+                st.rt.spawn(async move {
+                    match crate::image_decode::on_worker(
+                        bytes,
+                        crate::image_decode::PREVIEW,
+                        tx.scope.clone(),
+                    )
+                    .await
                     {
-                        st.pending_textures.insert(id, tex);
+                        Ok(pixels) => {
+                            let _ = tx.unbounded_send(UiEvent::PreviewLoaded {
+                                thread_id,
+                                id,
+                                pixels,
+                            });
+                        }
+                        Err(reason) => {
+                            let _ = tx.unbounded_send(UiEvent::PreviewFailed {
+                                thread_id,
+                                id,
+                                reason,
+                            });
+                        }
                     }
-                }
+                });
             }
-            true
+            st.selected.as_deref() == Some(&tid)
         }
         Err(e) => {
             st.set_status(&e);
@@ -78,7 +180,8 @@ pub(crate) fn add_pending_attachment(
 pub(crate) fn pending_item_widget(
     att: &PendingAttachment,
     texture: Option<&gtk4::gdk::Texture>,
-    tx: &futures_channel::mpsc::UnboundedSender<UiEvent>,
+    thread_id: &str,
+    tx: &crate::session_scope::Sender,
 ) -> Box {
     let thumb: Widget = match texture {
         Some(t) => {
@@ -119,9 +222,13 @@ pub(crate) fn pending_item_widget(
     remove.set_valign(Align::Start);
     remove.set_tooltip_text(Some("Remove"));
     let id = att.id;
+    let thread_id = thread_id.to_string();
     let tx = tx.clone();
     remove.connect_clicked(move |_| {
-        let _ = tx.unbounded_send(UiEvent::RemovePending { id });
+        let _ = tx.unbounded_send(UiEvent::RemovePending {
+            thread_id: thread_id.clone(),
+            id,
+        });
     });
     overlay.add_overlay(&remove);
 

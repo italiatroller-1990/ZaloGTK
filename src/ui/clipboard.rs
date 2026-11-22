@@ -24,14 +24,14 @@ use crate::pending;
 use crate::ui::ingest;
 use crate::ui::AppState;
 
-type Tx = futures_channel::mpsc::UnboundedSender<UiEvent>;
+type Tx = crate::session_scope::Sender;
 
 /// Install the Ctrl+V handler on `window`, scoped to `entry` (the composer).
 pub fn install_paste_shortcut(me: &Rc<RefCell<AppState>>, window: &Widget, entry: &Entry) {
     let controller = ShortcutController::new();
     controller.set_scope(ShortcutScope::Global);
 
-    let tx = me.borrow().tx.clone();
+    let me = me.clone();
     let entry = entry.clone();
     let action = CallbackAction::new(move |widget, _args| {
         // Only the composer: everywhere else Ctrl+V keeps its normal meaning.
@@ -40,6 +40,9 @@ pub fn install_paste_shortcut(me: &Rc<RefCell<AppState>>, window: &Widget, entry
         }
         let _ = widget;
         let Some(display) = gdk::Display::default() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(tx) = me.borrow().composer_sender() else {
             return glib::Propagation::Proceed;
         };
         if try_handle_clipboard(&tx, &display.clipboard()) {
@@ -63,12 +66,17 @@ pub fn install_paste_shortcut(me: &Rc<RefCell<AppState>>, window: &Widget, entry
 /// When we stage an attachment, the signal emission is stopped so the entry
 /// never inserts binary data; otherwise text pasting proceeds normally.
 pub fn install_paste_signal(me: &Rc<RefCell<AppState>>, entry: &Entry) {
-    let tx = me.borrow().tx.clone();
-    install_paste_signal_tx(&tx, entry);
+    let me = me.clone();
+    install_paste_provider(entry, move || me.borrow().composer_sender());
 }
 
+#[cfg(test)]
 fn install_paste_signal_tx(tx: &Tx, entry: &Entry) {
     let tx = tx.clone();
+    install_paste_provider(entry, move || Some(tx.clone()));
+}
+
+fn install_paste_provider(entry: &Entry, sender: impl Fn() -> Option<Tx> + 'static) {
     let Some(delegate) = entry
         .delegate()
         .and_then(|editable| editable.downcast::<gtk4::Text>().ok())
@@ -78,6 +86,7 @@ fn install_paste_signal_tx(tx: &Tx, entry: &Entry) {
     delegate.connect_local("paste-clipboard", false, move |args| {
         let text = args[0].get::<gtk4::Text>().ok()?;
         let display = gdk::Display::default()?;
+        let tx = sender()?;
         if try_handle_clipboard(&tx, &display.clipboard()) {
             glib::signal_stop_emission_by_name(&text, "paste-clipboard");
         }
@@ -110,8 +119,9 @@ fn try_handle_clipboard(tx: &Tx, clipboard: &gdk::Clipboard) -> bool {
 fn read_clipboard_image(tx: &Tx, clipboard: &gdk::Clipboard, mime: &'static str) {
     let tx = tx.clone();
     let read = clipboard.read_future(&[mime], glib::Priority::DEFAULT);
-    glib::MainContext::default().spawn_local(async move {
+    tx.clone().spawn_local(async move {
         let result = async {
+            let _permit = pending::read_permit().await?;
             let (stream, actual_mime) = read.await.map_err(|e| e.message().to_string())?;
             let mut buf: Vec<u8> = Vec::new();
             loop {
@@ -153,7 +163,7 @@ fn read_clipboard_image(tx: &Tx, clipboard: &gdk::Clipboard, mime: &'static str)
 fn read_clipboard_files(tx: &Tx, clipboard: &gdk::Clipboard) {
     let tx = tx.clone();
     let read = clipboard.read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT);
-    glib::MainContext::default().spawn_local(async move {
+    tx.clone().spawn_local(async move {
         match read.await {
             Ok(value) => match value.get::<gdk::FileList>() {
                 Ok(files) => {
@@ -198,6 +208,7 @@ mod tests {
     fn text_paste_flows_through_and_image_paste_is_staged() {
         run_gtk_test(|| {
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
+            let tx: Tx = tx.into();
             let entry = Entry::new();
             let win = gtk4::Window::new();
             win.set_child(Some(&entry));
@@ -268,6 +279,7 @@ mod tests {
             let value = glib::Value::from(files);
             let provider = gdk::ContentProvider::for_value(&value);
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
+            let tx: Tx = tx.into();
             let display = gdk::Display::default().expect("default display");
             let clipboard = display.clipboard();
             clipboard
@@ -298,6 +310,7 @@ mod tests {
     fn empty_and_unsupported_clipboards_are_not_claimed() {
         run_gtk_test(|| {
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
+            let tx: Tx = tx.into();
             let display = gdk::Display::default().expect("default display");
             let clipboard = display.clipboard();
 

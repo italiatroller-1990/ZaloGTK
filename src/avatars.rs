@@ -4,21 +4,13 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_BYTES: usize = 512 * 1024;
-const AVATAR_PIXELS: u32 = 96;
-
-#[derive(Clone, Debug)]
-pub struct AvatarPixels {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
+pub use crate::image_decode::Pixels as AvatarPixels;
 
 #[derive(Serialize, Deserialize)]
 struct Metadata {
@@ -29,8 +21,8 @@ struct Metadata {
 #[derive(Clone)]
 pub struct AvatarCache {
     root: PathBuf,
-    client: reqwest::Client,
     permits: Arc<tokio::sync::Semaphore>,
+    scope: crate::session_scope::Scope,
 }
 
 pub fn cache_key(value: &str) -> String {
@@ -44,16 +36,28 @@ impl AvatarCache {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::limited(3))
-                .build()
-                .expect("avatar HTTP client"),
             permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            scope: crate::session_scope::Scope::new(),
         }
     }
 
+    pub fn with_scope(mut self, scope: crate::session_scope::Scope) -> Self {
+        self.scope = scope;
+        self
+    }
+
     pub async fn load(&self, url: &str) -> Result<AvatarPixels, String> {
+        self.load_with(url, |url| async move {
+            crate::media_http::get(url.as_str()).await
+        })
+        .await
+    }
+
+    async fn load_with<F, Fut>(&self, url: &str, fetch: F) -> Result<AvatarPixels, String>
+    where
+        F: FnOnce(reqwest::Url) -> Fut,
+        Fut: std::future::Future<Output = Result<reqwest::Response, String>>,
+    {
         let parsed = reqwest::Url::parse(url).map_err(|_| "invalid avatar URL")?;
         if !matches!(parsed.scheme(), "https" | "http") {
             return Err("unsupported avatar URL scheme".into());
@@ -73,13 +77,8 @@ impl AvatarCache {
         {
             return Ok(pixels);
         }
-        let response = self
-            .client
-            .get(parsed)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| e.without_url().to_string())?;
+        let _network_permit = crate::media_http::acquire().await?;
+        let response = fetch(parsed).await?;
         if response
             .content_length()
             .is_some_and(|size| size > MAX_BYTES as u64)
@@ -96,14 +95,19 @@ impl AvatarCache {
             bytes.extend_from_slice(&chunk);
         }
         let url = url.to_string();
+        let scope = self.scope.clone();
         tokio::task::spawn_blocking(move || {
-            let (pixels, png) = decode(&bytes)?;
-            // Disk errors still allow this session to display the image.
-            let _ = write_cached(&directory, &url, &png);
-            Ok(pixels)
+            scope.run_blocking(|| {
+                let (pixels, png) = decode(&bytes)?;
+                // Disk errors still allow this session to display the image.
+                if let Err(error) = write_cached(&directory, &url, &png) {
+                    eprintln!("Could not save profile picture cache: {error}");
+                }
+                Ok(pixels)
+            })
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??
     }
 
     pub async fn load_local(&self, url: &str) -> Result<AvatarPixels, String> {
@@ -121,24 +125,9 @@ fn decode(bytes: &[u8]) -> Result<(AvatarPixels, Vec<u8>), String> {
     if bytes.len() > MAX_BYTES {
         return Err("avatar exceeds 512 KiB limit".into());
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(16 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader
-        .decode()
-        .map_err(|_| "invalid or oversized avatar image")?
-        .thumbnail(AVATAR_PIXELS, AVATAR_PIXELS);
-    let rgba = decoded.to_rgba8();
-    let pixels = AvatarPixels {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
-    };
+    let pixels = crate::image_decode::decode(bytes, crate::image_decode::AVATAR)?;
+    let decoded = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba.clone())
+        .ok_or_else(|| "invalid profile picture pixels".to_string())?;
     let mut png = Cursor::new(Vec::new());
     decoded
         .write_to(&mut png, image::ImageFormat::Png)
@@ -187,6 +176,26 @@ fn write_cached(directory: &Path, url: &str, png: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::time::Duration;
+
+    // Exercise response/caching rules with a loopback fixture. Production loads
+    // still use media_http's checked public-host downloader.
+    async fn load_fixture(cache: &AvatarCache, url: &str) -> Result<AvatarPixels, String> {
+        cache
+            .load_with(url, |url| async move {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .map_err(|e| e.to_string())?
+                    .get(url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+    }
 
     fn png() -> Vec<u8> {
         let mut bytes = Cursor::new(Vec::new());
@@ -234,14 +243,14 @@ mod tests {
         let directory = root("hit");
         let cache = AvatarCache::new(directory.clone());
         let first_url = server(200, png());
-        let first = cache.load(&first_url).await.unwrap();
+        let first = load_fixture(&cache, &first_url).await.unwrap();
         assert_eq!((first.width, first.height), (96, 96));
         // The one-shot HTTP server is gone: this succeeds only from disk.
         let reopened = AvatarCache::new(directory.clone());
         assert_eq!(reopened.load(&first_url).await.unwrap().rgba, first.rgba);
         let second_url = server(200, png());
         assert_ne!(cache_key(&first_url), cache_key(&second_url));
-        assert!(cache.load(&second_url).await.is_ok());
+        assert!(load_fixture(&cache, &second_url).await.is_ok());
         let _ = std::fs::remove_dir_all(directory);
     }
 
@@ -252,7 +261,7 @@ mod tests {
         let url = server(200, png());
         let entry = directory.join(cache_key(&url));
         write_cached(&entry, &url, b"invalid cached image").unwrap();
-        assert_eq!(cache.load(&url).await.unwrap().width, 96);
+        assert_eq!(load_fixture(&cache, &url).await.unwrap().width, 96);
         assert!(read_cached(&entry, &url).is_some());
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -269,7 +278,7 @@ mod tests {
             (200, vec![0; MAX_BYTES + 1]),
         ] {
             let url = server(status, bytes);
-            assert!(cache.load(&url).await.is_err());
+            assert!(load_fixture(&cache, &url).await.is_err());
             assert!(!directory.join(cache_key(&url)).exists());
         }
         let _ = std::fs::remove_dir_all(directory);
@@ -283,5 +292,18 @@ mod tests {
         std::fs::write(directory.join("avatar.png"), b"broken").unwrap();
         assert!(read_cached(&directory, "https://example.test/a").is_none());
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn production_loader_rejects_loopback_before_contacting_the_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cache = AvatarCache::new(root("public-host-policy"));
+        let url = format!("http://{}/avatar", listener.local_addr().unwrap());
+        assert!(cache.load(&url).await.unwrap_err().contains("non-public"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

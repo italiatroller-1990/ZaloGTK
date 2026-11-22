@@ -63,7 +63,8 @@ impl std::fmt::Debug for CookieJar {
 impl Serialize for CookieJar {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let json = self.to_json().map_err(serde::ser::Error::custom)?;
-        let value: serde_json::Value = serde_json::from_slice(&json).map_err(serde::ser::Error::custom)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&json).map_err(serde::ser::Error::custom)?;
         value.serialize(s)
     }
 }
@@ -140,7 +141,9 @@ impl Credentials {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(path)?;
         #[cfg(unix)]
-        file.set_permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600))?;
+        file.set_permissions(
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )?;
         file.write_all(&json)?;
         Ok(())
     }
@@ -172,10 +175,16 @@ mod tests {
     fn credentials_survive_serde_and_an_old_file_without_cookies_or_language_still_loads() {
         let c = Credentials::new(CookieJar::new());
         let back: Credentials = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!((back.imei.as_str(), back.language.as_str()), (c.imei.as_str(), "vi"));
+        assert_eq!(
+            (back.imei.as_str(), back.language.as_str()),
+            (c.imei.as_str(), "vi")
+        );
         assert!(back.cookies.is_empty());
         let old: Credentials = serde_json::from_str(r#"{"imei":"I","user_agent":"U"}"#).unwrap();
-        assert_eq!((old.language.as_str(), old.cookies.is_empty()), ("vi", true));
+        assert_eq!(
+            (old.language.as_str(), old.cookies.is_empty()),
+            ("vi", true)
+        );
     }
 
     /// A cookie that is a session cookie (no Expires), as Zalo's auth cookies are, survives export/import.
@@ -191,7 +200,10 @@ mod tests {
         assert_eq!(back.to_json().unwrap(), json);
         assert!(String::from_utf8(json).unwrap().contains("zpsid"));
         // through serde (as part of Credentials) too, and never in Debug output
-        let creds = Credentials { cookies: jar, ..Credentials::new(CookieJar::new()) };
+        let creds = Credentials {
+            cookies: jar,
+            ..Credentials::new(CookieJar::new())
+        };
         let text = serde_json::to_string(&creds).unwrap();
         let again: Credentials = serde_json::from_str(&text).unwrap();
         assert!(!again.cookies.is_empty());
@@ -203,10 +215,20 @@ mod tests {
         let url = reqwest::Url::parse("https://chat.zalo.me/").unwrap();
         let mut store = CookieStore::default();
         store.parse("zpsid=SECRET; Path=/; Secure", &url).unwrap();
-        let creds = Credentials { imei: "IMEI-SECRET".into(), cookies: CookieJar::from_store(store), ..Credentials::new(CookieJar::new()) };
+        let creds = Credentials {
+            imei: "IMEI-SECRET".into(),
+            cookies: CookieJar::from_store(store),
+            ..Credentials::new(CookieJar::new())
+        };
         let text = format!("{creds:?}");
-        assert!(!text.contains("IMEI-SECRET") && !text.contains("SECRET"), "{text}");
-        assert!(text.contains("<redacted>") && text.contains("user_agent"), "{text}");
+        assert!(
+            !text.contains("IMEI-SECRET") && !text.contains("SECRET"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<redacted>") && text.contains("user_agent"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -217,11 +239,15 @@ mod tests {
         let creds = Credentials::new(CookieJar::new());
         creds.save_private(&path).unwrap();
         let back = Credentials::load(&path).unwrap();
-        assert_eq!((back.imei.as_str(), back.user_agent.as_str()), (creds.imei.as_str(), creds.user_agent.as_str()));
+        assert_eq!(
+            (back.imei.as_str(), back.user_agent.as_str()),
+            (creds.imei.as_str(), creds.user_agent.as_str())
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&path), 0o600);
             // overwriting a world-readable file tightens it, and replaces the content
             let loose = dir.join("loose.json");

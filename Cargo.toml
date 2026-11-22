@@ -1,6 +1,6 @@
 [package]
 name = "zalogtk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Unofficial GTK4 client for Zalo, built on zca-rs"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ zca-rust = { path = "vendor/zca-rs" }
 
 gtk4 = { version = "0.10", features = ["v4_14"] }
 
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "rt", "sync", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "rt", "sync", "time", "fs", "net"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "stream"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # tokio → GTK main loop bridge ('glib::Sender' was removed in glib 0.21)
@@ -24,7 +24,7 @@ rusqlite = { version = "0.37", default-features = false }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 # Already used by zca-rs; reuse its image codecs for bounded avatar decoding.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 sha2 = "0.11"
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store"] }
 # v1_8 feature: ToolbarView/NavigationSplitView/SwitchRow (1.4), AboutDialog/

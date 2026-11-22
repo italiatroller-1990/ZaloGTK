@@ -28,7 +28,11 @@ impl QrMatrix {
     pub fn from_text(text: &str) -> Result<QrMatrix> {
         let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| Error::Qr(e.to_string()))?;
         let size = code.width();
-        let bits = code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect();
+        let bits = code
+            .to_colors()
+            .iter()
+            .map(|c| *c == qrcode::Color::Dark)
+            .collect();
         Ok(QrMatrix { size, bits })
     }
 
@@ -54,7 +58,9 @@ fn finder_expected(dx: usize, dy: usize) -> bool {
 
 /// Sample the module grid out of a QR PNG (the `png` of [`QrEvent::Generated`](crate::QrEvent::Generated)).
 pub fn sample_png(png: &[u8]) -> Result<QrMatrix> {
-    let img = image::load_from_memory(png).map_err(|e| Error::Qr(e.to_string()))?.to_rgba8();
+    let img = image::load_from_memory(png)
+        .map_err(|e| Error::Qr(e.to_string()))?
+        .to_rgba8();
     let (w, h) = img.dimensions();
     let dark = |x: u32, y: u32| -> bool {
         let [r, g, b, a] = img.get_pixel(x.min(w - 1), y.min(h - 1)).0;

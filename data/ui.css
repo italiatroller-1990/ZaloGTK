@@ -39,6 +39,11 @@ listbox.navigation-sidebar row {
     color: @accent_fg_color;
 }
 
+/* A message that @-mentions the current user gets a highlighted border. */
+.bubble.mentioned {
+    border: 1px solid @accent_color;
+}
+
 .bubble.own .caption {
     color: mix(@accent_bg_color, @accent_fg_color, 0.35);
 }
@@ -137,4 +142,14 @@ listbox.navigation-sidebar row {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
     font-weight: 700;
+}
+.quote {
+  border-left: 3px solid @accent_color;
+  padding-left: 8px;
+  margin-bottom: 4px;
+}
+
+.search-match {
+    background-color: alpha(@accent_bg_color, 0.15);
+    border-radius: 8px;
 }

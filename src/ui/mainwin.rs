@@ -31,6 +31,13 @@ pub type DisplayNames = HashMap<String, String>;
 /// (an AdwBreakpoint applies this; no hardcoded window sizes anywhere).
 const NARROW_BREAKPOINT: &str = "max-width: 720px";
 
+/// The emoji picker: a fixed, small set that needs no network or font magic.
+const EMOJIS: &[&str] = &[
+    "😀", "😄", "😅", "🤣", "🙂", "😉", "😍", "🥰", "😘", "😗", "😜", "🤪", "🤗", "🤔", "🤨", "😐",
+    "😴", "😭", "😤", "😠", "🥺", "😱", "🤯", "🥳", "👍", "👎", "👌", "✌️", "🤝", "🙏", "💪", "👏",
+    "❤️", "💔", "✨", "🎉", "🔥", "💯", "⭐", "🌈", "☕", "🍚", "🍜", "🍻", "🎂", "🌸", "🌻", "🌍",
+];
+
 pub struct MainUi {
     pub window: adw::ApplicationWindow,
     pub split: adw::NavigationSplitView,
@@ -53,9 +60,28 @@ pub struct MainUi {
     pub sticker_popover: gtk4::Popover,
     pub sticker_search: gtk4::SearchEntry,
     pub sticker_grid: gtk4::FlowBox,
+    pub sticker_status: Label,
+    pub sticker_spinner: gtk4::Spinner,
+    pub sticker_retry: Button,
     pub reply_banner: Box,
     pub reply_label: Label,
     pub reply_close: Button,
+    /// In-conversation message search (hidden until the header button or
+    /// Ctrl+Shift+F opens it).
+    pub chat_search_btn: Button,
+    pub chat_search_revealer: gtk4::Revealer,
+    pub chat_search: gtk4::SearchEntry,
+    pub search_status: Label,
+    pub search_results: ListBox,
+    pub search_scroll: ScrolledWindow,
+    pub older_btn: Button,
+    pub newer_btn: Button,
+    pub latest_btn: Button,
+    pub history_label: Label,
+    /// Emoji picker button (small static grid next to the stickers).
+    pub emoji_btn: Button,
+    pub emoji_popover: gtk4::Popover,
+    pub emoji_grid: gtk4::FlowBox,
     /// Horizontal strip of pending (clipboard) attachments above the composer.
     pub pending_box: Box,
     pub pending_scroll: ScrolledWindow,
@@ -131,6 +157,34 @@ impl MainUi {
         info_btn.add_css_class("flat");
         info_btn.set_tooltip_text(Some("Conversation info"));
 
+        let chat_search_btn = Button::from_icon_name("loupe-symbolic");
+        chat_search_btn.add_css_class("flat");
+        chat_search_btn.set_tooltip_text(Some("Search in conversation"));
+
+        let chat_search = gtk4::SearchEntry::new();
+        chat_search.set_placeholder_text(Some("Search saved messages…"));
+        chat_search.set_search_delay(300);
+        let search_status = Label::new(None);
+        search_status.set_xalign(0.0);
+        let search_results = ListBox::new();
+        search_results.set_selection_mode(gtk4::SelectionMode::None);
+        let search_scroll = ScrolledWindow::builder()
+            .child(&search_results)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .max_content_height(240)
+            .propagate_natural_height(true)
+            .visible(false)
+            .build();
+        let search_box = Box::new(Orientation::Vertical, 6);
+        search_box.append(&chat_search);
+        search_box.append(&search_status);
+        search_box.append(&search_scroll);
+        let chat_search_revealer = gtk4::Revealer::builder()
+            .child(&search_box)
+            .transition_type(gtk4::RevealerTransitionType::SlideDown)
+            .reveal_child(false)
+            .build();
+
         let chat_menu_btn = MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&super::dialogs::app_menu_model())
@@ -140,8 +194,9 @@ impl MainUi {
         let chat_header = adw::HeaderBar::new();
         chat_header.pack_start(&back_btn);
         chat_header.set_title_widget(Some(&title_box));
-        chat_header.pack_end(&info_btn);
         chat_header.pack_end(&chat_menu_btn);
+        chat_header.pack_end(&info_btn);
+        chat_header.pack_end(&chat_search_btn);
 
         // Messages
         let messages = ListBox::new();
@@ -158,7 +213,7 @@ impl MainUi {
 
         let message_stack = Stack::new();
         message_stack.set_vexpand(true);
-        message_stack.add_named(&chat_status.stack, Some("sync"));
+        message_stack.add_named(&chat_status.stack, Some("status"));
         message_stack.add_named(&clamp, Some("messages"));
 
         // Empty state
@@ -234,6 +289,13 @@ impl MainUi {
 
         let sticker_search = gtk4::SearchEntry::new();
         sticker_search.set_placeholder_text(Some("Search stickers…"));
+        sticker_search.set_search_delay(300);
+        let sticker_spinner = gtk4::Spinner::new();
+        sticker_spinner.set_visible(false);
+        let sticker_status = Label::new(Some("Search for stickers to get started"));
+        sticker_status.set_wrap(true);
+        let sticker_retry = Button::with_label("Retry");
+        sticker_retry.set_visible(false);
 
         let sticker_grid = gtk4::FlowBox::new();
         sticker_grid.set_selection_mode(gtk4::SelectionMode::None);
@@ -247,8 +309,43 @@ impl MainUi {
             .build();
 
         popover_box.append(&sticker_search);
+        popover_box.append(&sticker_spinner);
+        popover_box.append(&sticker_status);
+        popover_box.append(&sticker_retry);
         popover_box.append(&sticker_scroll);
         sticker_popover.set_child(Some(&popover_box));
+
+        // Emoji button: a small static grid of common emoji, inserted at the
+        // composer cursor.
+        let emoji_btn = Button::from_icon_name("emoji-symbols-symbolic");
+        emoji_btn.add_css_class("flat");
+        emoji_btn.set_tooltip_text(Some("Emoji"));
+
+        let emoji_popover = gtk4::Popover::new();
+        emoji_popover.set_parent(&emoji_btn);
+        emoji_popover.set_autohide(true);
+        let emoji_grid = gtk4::FlowBox::new();
+        emoji_grid.set_selection_mode(gtk4::SelectionMode::None);
+        emoji_grid.set_max_children_per_line(8);
+        emoji_grid.set_min_children_per_line(8);
+        emoji_grid.set_margin_top(8);
+        emoji_grid.set_margin_bottom(8);
+        emoji_grid.set_margin_start(8);
+        emoji_grid.set_margin_end(8);
+        for emoji in EMOJIS {
+            let btn = Button::new();
+            btn.set_label(emoji);
+            btn.add_css_class("flat");
+            btn.set_tooltip_text(Some(*emoji));
+            emoji_grid.append(&btn);
+        }
+        let emoji_scroll = ScrolledWindow::builder()
+            .child(&emoji_grid)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .max_content_height(240)
+            .propagate_natural_height(true)
+            .build();
+        emoji_popover.set_child(Some(&emoji_scroll));
 
         // Send button
         let send = Button::from_icon_name("mail-send-symbolic");
@@ -259,6 +356,7 @@ impl MainUi {
         let composer = Box::new(Orientation::Horizontal, 8);
         composer.append(&attachment_btn);
         composer.append(&sticker_btn);
+        composer.append(&emoji_btn);
         composer.append(&entry);
         composer.append(&send);
 
@@ -267,12 +365,31 @@ impl MainUi {
         composer_bar.append(&reply_banner);
         composer_bar.append(&pending_scroll);
         composer_bar.append(&composer);
+        let older_btn = Button::with_label("Older");
+        let newer_btn = Button::with_label("Newer");
+        let latest_btn = Button::with_label("Latest");
+        for button in [&older_btn, &newer_btn, &latest_btn] {
+            button.add_css_class("flat");
+        }
+        older_btn.set_tooltip_text(Some("Load older messages"));
+        newer_btn.set_tooltip_text(Some("Load newer saved messages"));
+        let history_label = Label::new(None);
+        history_label.set_hexpand(true);
+        history_label.set_xalign(0.0);
+        history_label.add_css_class("dim-label");
+        let history_controls = Box::new(Orientation::Horizontal, 6);
+        history_controls.append(&history_label);
+        history_controls.append(&older_btn);
+        history_controls.append(&newer_btn);
+        history_controls.append(&latest_btn);
+        composer_bar.prepend(&history_controls);
 
         // ===================================================================
         // Assemble the chat page
         // ===================================================================
         let chat_view = adw::ToolbarView::new();
         chat_view.add_top_bar(&chat_header);
+        chat_view.add_top_bar(&chat_search_revealer);
         chat_view.set_content(Some(&stack));
         chat_view.add_bottom_bar(&composer_bar);
         let content_page = adw::NavigationPage::new(&chat_view, "Conversation");
@@ -338,9 +455,25 @@ impl MainUi {
             sticker_popover,
             sticker_search,
             sticker_grid,
+            sticker_status,
+            sticker_spinner,
+            sticker_retry,
             reply_banner,
             reply_label,
             reply_close,
+            chat_search_btn,
+            chat_search_revealer,
+            chat_search,
+            search_status,
+            search_results,
+            search_scroll,
+            older_btn,
+            newer_btn,
+            latest_btn,
+            history_label,
+            emoji_btn,
+            emoji_popover,
+            emoji_grid,
             pending_box,
             pending_scroll,
             chat_status,

@@ -9,6 +9,7 @@ use libadwaita::prelude::*;
 pub struct LoginUi {
     pub window: adw::ApplicationWindow,
     pub offline: gtk4::Button,
+    pub retry: gtk4::Button,
     qr: Picture,
     status: Label,
     error: Label,
@@ -75,6 +76,9 @@ impl LoginUi {
         root.append(&error);
         let offline = gtk4::Button::with_label("Browse saved messages");
         root.append(&offline);
+        let retry = gtk4::Button::with_label("Retry login");
+        retry.set_visible(false);
+        root.append(&retry);
         view.set_content(Some(&root));
 
         window.set_content(Some(&view));
@@ -82,6 +86,7 @@ impl LoginUi {
         Self {
             window,
             offline,
+            retry,
             qr,
             status,
             error,
@@ -103,5 +108,6 @@ impl LoginUi {
     pub fn set_error(&self, text: String) {
         self.error.set_text(&text);
         self.error.set_visible(true);
+        self.retry.set_visible(true);
     }
 }

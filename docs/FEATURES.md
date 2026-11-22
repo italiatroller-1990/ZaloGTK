@@ -4,7 +4,7 @@ Implementation details and the current feature/limitation list. The
 [README](../README.md) stays short; this file carries the details.
 
 See [Contacts and synchronization](CONTACTS_AND_SYNC.md) for the contact GET
-fix, profile-picture cache, schema version 3, reconnect catch-up, and offline
+fix, profile-picture cache, history checkpoints, reconnect catch-up, and offline
 browsing behavior and verification limits.
 
 ## Implemented today
@@ -50,6 +50,18 @@ browsing behavior and verification limits.
   `~/Downloads` (or `$XDG_DOWNLOAD_DIR` / `./downloads`), with collision-safe
   file naming and button feedback while the download runs.
 
+### Bounded conversation windows
+
+- At most 200 message rows are rendered. Paging reuses rows shared by the old
+  and new windows and anchors scrolling to a retained row.
+- Up to 600 saved messages are retained for the active conversation, 20 per
+  inactive conversation, with a 2,000-message aggregate budget. Only messages
+  acknowledged by SQLite may be evicted; cache failures retain unsaved data.
+- Sidebar previews, last activity and unread totals survive eviction. Selecting
+  a previously trimmed conversation restores its recent window from disk.
+- **Older**, **Newer** and **Latest** browse the saved history, and scrolling to
+  the top moves through older windows before requesting server history.
+
 ### Message history
 
 - zca-rs history is global per thread type (one request returns the newest
@@ -77,7 +89,13 @@ browsing behavior and verification limits.
 
 ### Local SQLite cache
 
-- `$XDG_DATA_HOME/zalogtk/messages.db` (system SQLite via rusqlite, WAL mode).
+- `$XDG_DATA_HOME/zalogtk/accounts/<SHA-256-of-account-UID>/messages.db`
+  (system SQLite via rusqlite, WAL mode). Contact snapshots are stored beside
+  each account's database. The legacy cache is copied with SQLite to the
+  account named in its saved contact metadata; the original remains on disk.
+- Schema version 7 adds a SQLite FTS5 index of displayed message content.
+  Migration backfills old caches in bounded batches; inserts, repairs and recalls
+  update the index within the same transaction.
 - Schema version is tracked with `PRAGMA user_version`; migrations run in order
   on open, and a database from a newer build is never downgraded.
 - Conversations and messages are stored with stable ids, sender, thread,
@@ -108,6 +126,10 @@ browsing behavior and verification limits.
 - Reconnection is bounded exponential backoff per connection (2 s, 4 s, … capped
   at 60 s, 8 attempts). When the budget runs out, one fresh connection opens
   after a 30 s cooldown, which re-arms the budget.
+- Each connection recovers recent history from the newest page to its last
+  completed checkpoint. Recovery preserves the older-history cursor and has
+  its own 24-page budget per thread type. A paused or failed recovery offers
+  Retry; incomplete recovery never advances the saved checkpoint.
 - Recalled (undone) messages disappear from the thread and from the cache.
 - Sent messages appear immediately when the server accepts them (echo dedupes);
   without a server-assigned id they appear when the echo arrives.
@@ -122,15 +144,76 @@ browsing behavior and verification limits.
   - **Recall ("Thu hồi")**: On own messages, instantly sends an undo request (`client.undo()`) and recalls the message.
   - **Copy text ("Sao chép")**: Copies text directly to the system clipboard.
 - **Attachment sending**: File chooser dialog attached to the composer paperclip button, uploading photos or files via `client.send_attachment()`.
-- **Sticker drawer & search**: Smiley button opens a sticker popover with real-time keyword search (`client.search_stickers()`) and click-to-send (`client.send_sticker()`).
+- **Sticker drawer & search**: Smiley button opens a picker with debounced keyword
+  search (`client.search_stickers()`), cancellation and stale-result rejection,
+  loading / empty / error states and Retry. Blank queries show up to 24 recently
+  sent stickers from the current account; they do not call the API with an empty
+  keyword. Static previews avoid showing whole sprite sheets. Sending uses
+  `client.send_sticker()` and only accepted sends enter the recent list.
+- **Animated stickers in chats**: Sent and received stickers play animated
+  WebP/APNG files and PNG sprite strips as individual frames. Frame timing is
+  preserved for animated files; older sprite strips play at 10 frames per
+  second. Animation decoding and caching are bounded, and failed animation
+  downloads fall back to the sticker's still image.
 - **Cloud của tôi (My Cloud)**: A dedicated personal chat for notes and cross-device file storage permanently pinned at the top of the conversation list.
 - **New Chat / New Group**: The sidebar `+` button opens a dialog with two pages:
   - *New Chat* looks up a Zalo user by phone number (`client.find_user()`), then can open a direct chat immediately or send a friend request (`client.send_friend_request()`).
   - *New Group* uses the friend list loaded with `get_all_friends` (`client.friends()`), lets the user select members and an optional name/avatar, and creates the group with `client.create_group()`.
   - Newly created direct chats and groups are persisted as empty conversation rows in SQLite and opened immediately.
-- **Image Lightbox**: Clicking any photo in a conversation opens a focused viewer window with full zoom and inspection.
+- **Image Lightbox**: Clicking any photo in a conversation opens a focused viewer window with full zoom and inspection. If the full-size photo cannot be fetched (offline, expired URL), the viewer opens the conversation's cached preview instead of failing.
 
-### GNOME / libadwaita interface
+### Desktop notifications, mute and pin
+
+- Incoming messages surface in the desktop notification center (`gio::Notification`),
+  with the conversation name and a preview as body. A notification for the same
+  conversation replaces the previous one, so a busy chat does not flood the list.
+- Clicking a notification opens that conversation (`app.open-thread` carries the
+  thread id); its pending notification is withdrawn once read.
+- Notifications are skipped when the conversation is open and the window is
+  focused, and never fire for own messages or muted conversations.
+- Realtime notifications use SQLite's duplicate check, so replayed messages
+  remain quiet after their in-memory rows have been evicted. Cache write failures
+  keep incoming notifications available alongside unsaved messages.
+- Closing the window keeps ZaloGTK running in the background (notifications keep
+  arriving); the menu's *Quit* or `Ctrl+Q` exits completely.
+- Right-click a conversation row to **Pin** (kept at the top of the sidebar) or
+  **Mute** (no notifications). Both are local-only flags persisted in the SQLite
+  cache (schema v6) and shown as small icons on the row.
+
+## Message actions
+
+- **Forward…**: the right-click menu forwards text messages into any other
+  conversation (a searchable picker lists them). The Zalo Web forward endpoint
+  carries text only; other message types report that they cannot be forwarded.
+- **Mentions**: incoming `@mentions` (including `@All`) render bold; messages
+  that mention the current user get a highlighted border. Out-of-range or
+  overlapping mention spans stay plain text.
+- **In-app playback**: voice messages and videos have a *Play* button next to
+  *Save*. The media downloads once into a per-message temp file (reused across
+  plays) and opens in a GStreamer player window — no external player.
+- **Emoji picker**: a small static grid inserts emoji into the composer at the
+  cursor.
+
+## In-conversation search
+
+- The loupe button or `Ctrl+Shift+F` searches the entire saved conversation,
+  including messages outside the loaded window. FTS5 indexes displayed text,
+  media labels, file names, links and quotes. Searches are case-insensitive,
+  fold Vietnamese accents, and match a prefix on the last word.
+- Up to 100 newest matches appear with sender, timestamp and excerpt. Selecting
+  a result closes search and restores a bounded surrounding message window,
+  highlighting the selected message. `Esc` clears and closes the results.
+- Search runs outside the GTK thread. Changing queries, accounts or conversations
+  invalidates prior results. Unsaved messages enter the index after SQLite commits.
+
+## Group info and logout
+
+- The info button on a group conversation opens a member list dialog with names
+  resolved through the group info / member endpoints.
+- *Log out* in the primary menu stops the listener, clears the stored session
+  (keyring and file) and returns to the QR login window.
+
+## GNOME / libadwaita interface
 
 - `AdwApplication` (`io.github.zalogtk`) with `AdwApplicationWindow`,
   `AdwHeaderBar` and `AdwToolbarView` on both the login and the main window.
@@ -189,10 +272,11 @@ browsing behavior and verification limits.
 
 ### Keyboard shortcuts
 
-- `Ctrl+F` — focus the conversation search; `Ctrl+V` — paste text, or attach
-  a clipboard image when the composer is focused; `Enter` — send;
-  `Ctrl+W` — close the window; `Ctrl+,` — preferences; `Ctrl+?` / `F1` —
-  shortcuts window; `Ctrl+Q` — quit.
+- `Ctrl+F` — focus the conversation search; `Ctrl+Shift+F` — search inside the
+  open conversation; `Ctrl+V` — paste text, or attach a clipboard image when the
+  composer is focused; `Enter` — send;
+  `Ctrl+W` — close the window (stays in the background); `Ctrl+,` — preferences;
+  `Ctrl+?` / `F1` — shortcuts window; `Ctrl+Q` — quit.
 
 ## Architecture
 
@@ -216,7 +300,10 @@ receipt monotonicity, reaction add/replace/remove and removal no-ops, unread
 counting and mark-read, session JSON round-trips and rejection of corrupted
 stored sessions, SQLite round trips (including receipts, reactions and
 the read cursor), idempotent writes, batch overlap, limits, thread isolation,
-cache deletion, migration reruns and never downgrading a newer database.
+cache deletion, migration reruns and never downgrading a newer database, and
+the mute/pin flag persistence plus v5→v6 migration, pinned-first sidebar
+ordering, mention markup (UTF-16 spans, escaping, out-of-range spans) and the
+in-conversation search matcher.
 
 ## Known limitations
 
@@ -229,15 +316,9 @@ cache deletion, migration reruns and never downgrading a newer database.
 - zca-rs has no per-conversation history API, so "load older messages of this
   conversation" spends global per-kind pages; conversations mostly inactive
   relative to other chats may need several scroll-ups to reach far back.
-- Attachments open from a save-to-disk flow; there is no in-app viewer for
-  videos/audio/files, and the preview images only load while online.
 - Typing indicators cannot be supported: zca-rs does not decode the typing
   frames of the listener connection.
-- Creating new chats from the app is limited to messaging existing friends and
-  groups; group creation has no zca-rs API at all.
-- Saved conversations show an approximate unread state (present-or-not) until
-  their messages restore from disk.
-- Group member information and message mentions are not rendered yet.
+- Saved conversations use unread totals from SQLite, including unloaded messages.
 - Read receipts require the listener to be connected; a reconnect gap can delay
   them.
 - The engine is driven by community reverse-engineering of the Zalo Web protocol

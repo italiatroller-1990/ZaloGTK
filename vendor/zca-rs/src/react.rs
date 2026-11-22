@@ -78,7 +78,11 @@ impl ReactionIcon {
         if code.is_empty() {
             return ReactionIcon::None;
         }
-        PANEL.iter().find(|p| p.2 == code).map(|p| p.0.clone()).unwrap_or_else(|| ReactionIcon::Other(code.to_string()))
+        PANEL
+            .iter()
+            .find(|p| p.2 == code)
+            .map(|p| p.0.clone())
+            .unwrap_or_else(|| ReactionIcon::Other(code.to_string()))
     }
 
     /// The `rIcon` code Zalo uses.
@@ -99,8 +103,15 @@ impl ReactionIcon {
     pub fn emoji(&self) -> String {
         match self {
             ReactionIcon::None => String::new(),
-            ReactionIcon::Other(c) => MORE.iter().find(|(i, _)| i == c).map_or_else(|| c.clone(), |(_, e)| (*e).to_string()),
-            panel => PANEL.iter().find(|p| &p.0 == panel).map_or("", |p| p.1).to_string(),
+            ReactionIcon::Other(c) => MORE
+                .iter()
+                .find(|(i, _)| i == c)
+                .map_or_else(|| c.clone(), |(_, e)| (*e).to_string()),
+            panel => PANEL
+                .iter()
+                .find(|p| &p.0 == panel)
+                .map_or("", |p| p.1)
+                .to_string(),
         }
     }
 
@@ -138,32 +149,54 @@ impl Reaction {
     /// Oldest first: a person's newer reaction on a message replaces their older one.
     pub fn from_json(data: &Value, own_uid: &str) -> Vec<Reaction> {
         let mut out = Vec::new();
-        for (key, thread_type) in [("reacts", ThreadType::User), ("reactGroups", ThreadType::Group)] {
+        for (key, thread_type) in [
+            ("reacts", ThreadType::User),
+            ("reactGroups", ThreadType::Group),
+        ] {
             for item in data[key].as_array().into_iter().flatten() {
                 let content: Value = match &item["content"] {
                     Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
                     v => v.clone(),
                 };
-                let (Some(from), id_to) = (id_of(&item["uidFrom"]), id_of(&item["idTo"]).unwrap_or_else(|| "0".into())) else { continue };
+                let (Some(from), id_to) = (
+                    id_of(&item["uidFrom"]),
+                    id_of(&item["idTo"]).unwrap_or_else(|| "0".into()),
+                ) else {
+                    continue;
+                };
                 let mine = from == "0" || from == own_uid;
                 let thread_id = if thread_type.is_group() {
                     id_to
                 } else if mine {
-                    if id_to == "0" { own_uid.to_string() } else { id_to }
+                    if id_to == "0" {
+                        own_uid.to_string()
+                    } else {
+                        id_to
+                    }
                 } else {
                     from.clone()
                 };
                 let icon = ReactionIcon::from_code(content["rIcon"].as_str().unwrap_or(""));
                 for r in content["rMsg"].as_array().into_iter().flatten() {
-                    let Some(msg_id) = id_of(&r["gMsgID"]) else { continue };
+                    let Some(msg_id) = id_of(&r["gMsgID"]) else {
+                        continue;
+                    };
                     out.push(Reaction {
                         thread_id: thread_id.clone(),
                         thread_type,
                         msg_id,
                         cli_msg_id: id_of(&r["cMsgID"]),
-                        user_id: if mine { own_uid.to_string() } else { from.clone() },
+                        user_id: if mine {
+                            own_uid.to_string()
+                        } else {
+                            from.clone()
+                        },
                         is_self: mine,
-                        user_name: if mine { String::new() } else { item["dName"].as_str().unwrap_or("").to_string() },
+                        user_name: if mine {
+                            String::new()
+                        } else {
+                            item["dName"].as_str().unwrap_or("").to_string()
+                        },
                         icon: icon.clone(),
                     });
                 }
@@ -184,11 +217,24 @@ mod tests {
     fn the_panel_maps_to_zca_js_codes() {
         let panel = ReactionIcon::panel();
         let codes: Vec<(&str, i32)> = panel.iter().map(|i| (i.code(), i.r_type())).collect();
-        assert_eq!(codes, [("/-heart", 5), ("/-strong", 3), (":>", 0), (":o", 32), (":-((", 2), (":-h", 20)]);
+        assert_eq!(
+            codes,
+            [
+                ("/-heart", 5),
+                ("/-strong", 3),
+                (":>", 0),
+                (":o", 32),
+                (":-((", 2),
+                (":-h", 20)
+            ]
+        );
         assert_eq!(ReactionIcon::from_emoji("❤️"), Some(ReactionIcon::Heart));
         assert_eq!(ReactionIcon::from_emoji("🎉"), None);
         // taking a reaction back: an empty icon with rType -1
-        assert_eq!((ReactionIcon::None.code(), ReactionIcon::None.r_type()), ("", -1));
+        assert_eq!(
+            (ReactionIcon::None.code(), ReactionIcon::None.r_type()),
+            ("", -1)
+        );
         for icon in ReactionIcon::panel() {
             assert_eq!(ReactionIcon::from_code(icon.code()), icon);
         }
@@ -228,14 +274,41 @@ mod tests {
         // a DM reaction from them: the chat is them; the message id may be a JSON number
         assert_eq!(
             got[0],
-            Reaction { thread_id: "42".into(), thread_type: ThreadType::User, msg_id: "7000000000000000001".into(), cli_msg_id: Some("1700000000000".into()), user_id: "42".into(), is_self: false, user_name: "Alice".into(), icon: ReactionIcon::Heart }
+            Reaction {
+                thread_id: "42".into(),
+                thread_type: ThreadType::User,
+                msg_id: "7000000000000000001".into(),
+                cli_msg_id: Some("1700000000000".into()),
+                user_id: "42".into(),
+                is_self: false,
+                user_name: "Alice".into(),
+                icon: ReactionIcon::Heart
+            }
         );
         // uidFrom "0" is me: the chat is the other party (idTo)
-        assert_eq!((got[1].thread_id.as_str(), got[1].user_id.as_str(), got[1].is_self, got[1].user_name.as_str(), &got[1].icon), ("42", ME, true, "", &ReactionIcon::Like));
+        assert_eq!(
+            (
+                got[1].thread_id.as_str(),
+                got[1].user_id.as_str(),
+                got[1].is_self,
+                got[1].user_name.as_str(),
+                &got[1].icon
+            ),
+            ("42", ME, true, "", &ReactionIcon::Like)
+        );
         // groups: the group id, the sender's uid and name
         assert_eq!(
             got[2],
-            Reaction { thread_id: "2000000000000000002".into(), thread_type: ThreadType::Group, msg_id: "7000000000000000003".into(), cli_msg_id: Some("8".into()), user_id: "77".into(), is_self: false, user_name: "Carol".into(), icon: ReactionIcon::Wow }
+            Reaction {
+                thread_id: "2000000000000000002".into(),
+                thread_type: ThreadType::Group,
+                msg_id: "7000000000000000003".into(),
+                cli_msg_id: Some("8".into()),
+                user_id: "77".into(),
+                is_self: false,
+                user_name: "Carol".into(),
+                icon: ReactionIcon::Wow
+            }
         );
         // my own uid counts as me too, and an empty icon is the reaction taken back
         assert_eq!((got[3].is_self, &got[3].icon), (true, &ReactionIcon::None));
@@ -244,10 +317,17 @@ mod tests {
     #[test]
     fn junk_frames_decode_to_nothing_and_never_panic() {
         assert!(Reaction::from_json(&json!({}), ME).is_empty());
-        assert!(Reaction::from_json(&json!({"reacts": [{"uidFrom": "42", "content": "not json"}]}), ME).is_empty());
+        assert!(Reaction::from_json(
+            &json!({"reacts": [{"uidFrom": "42", "content": "not json"}]}),
+            ME
+        )
+        .is_empty());
         assert!(Reaction::from_json(&json!({"reacts": [{"content": "{}"}, {"uidFrom": "42", "content": {"rMsg": [{}], "rIcon": "/-heart"}}]}), ME).is_empty());
         // content as an object (not a string) is accepted too
-        let ok = Reaction::from_json(&json!({"reacts": [{"uidFrom": "42", "idTo": "0", "content": {"rMsg": [{"gMsgID": "5"}], "rIcon": ":>"}}]}), ME);
+        let ok = Reaction::from_json(
+            &json!({"reacts": [{"uidFrom": "42", "idTo": "0", "content": {"rMsg": [{"gMsgID": "5"}], "rIcon": ":>"}}]}),
+            ME,
+        );
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].icon, ReactionIcon::Haha);
     }

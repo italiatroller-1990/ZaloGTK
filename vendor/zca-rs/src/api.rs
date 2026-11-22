@@ -60,12 +60,15 @@ pub(crate) async fn get(
     params: &Value,
 ) -> Result<Value> {
     let response = get_encrypted(http, session, service, path, params).await?;
-    let code = response["error_code"].as_i64()
+    let code = response["error_code"]
+        .as_i64()
         .ok_or_else(|| Error::protocol("API response without a valid error_code"))?;
     if code != 0 {
         return Err(api_error(&response));
     }
-    response.get("data").cloned()
+    response
+        .get("data")
+        .cloned()
         .ok_or_else(|| Error::protocol("API response without data"))
 }
 
@@ -101,7 +104,10 @@ async fn get_encrypted(
         .as_str()
         .ok_or_else(|| Error::protocol("API response without data"))?;
     let b64 = percent_encoding::percent_decode_str(wire).decode_utf8()?;
-    Ok(serde_json::from_str(&crypto::decode_aes(&session.secret_key, &b64)?)?)
+    Ok(serde_json::from_str(&crypto::decode_aes(
+        &session.secret_key,
+        &b64,
+    )?)?)
 }
 
 pub(crate) async fn post(
@@ -150,30 +156,48 @@ pub struct Friend {
 impl Friend {
     /// The best name: the display name, else the Zalo name; `None` when both are empty.
     pub fn name(&self) -> Option<&str> {
-        [self.display_name.as_str(), self.zalo_name.as_str()].into_iter().find(|s| !s.is_empty())
+        [self.display_name.as_str(), self.zalo_name.as_str()]
+            .into_iter()
+            .find(|s| !s.is_empty())
     }
 }
 
 /// zca-js `getAllFriends`.
 pub(crate) async fn friends(http: &Http, session: &Session, imei: &str) -> Result<Vec<Friend>> {
     let params = json!({"incInvalid": 1, "page": 1, "count": 20000, "avatar_size": 120, "actiontime": 0, "imei": imei});
-    let data = get(http, session, "profile", "/api/social/friend/getfriends", &params).await?;
+    let data = get(
+        http,
+        session,
+        "profile",
+        "/api/social/friend/getfriends",
+        &params,
+    )
+    .await?;
     parse_friends(&data)
 }
 
 fn parse_friends(data: &Value) -> Result<Vec<Friend>> {
-    let entries = data.as_array()
+    let entries = data
+        .as_array()
         .ok_or_else(|| Error::protocol("friends response must be an array"))?;
-    entries.iter().map(|f| {
-        let uid = id_of(&f["userId"]).filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| Error::protocol("friend without a valid userId"))?;
-        let text = |key: &str| match f.get(key) {
-            None | Some(Value::Null) => Ok(String::new()),
-            Some(Value::String(value)) => Ok(value.clone()),
-            _ => Err(Error::protocol(format!("friend has invalid {key}"))),
-        };
-        Ok(Friend { uid, display_name: text("displayName")?, zalo_name: text("zaloName")?, avatar: text("avatar")? })
-    })
+    entries
+        .iter()
+        .map(|f| {
+            let uid = id_of(&f["userId"])
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| Error::protocol("friend without a valid userId"))?;
+            let text = |key: &str| match f.get(key) {
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(Value::String(value)) => Ok(value.clone()),
+                _ => Err(Error::protocol(format!("friend has invalid {key}"))),
+            };
+            Ok(Friend {
+                uid,
+                display_name: text("displayName")?,
+                zalo_name: text("zaloName")?,
+                avatar: text("avatar")?,
+            })
+        })
         .collect()
 }
 
@@ -251,7 +275,8 @@ pub(crate) async fn find_user(
         "imei": imei,
         "reqSrc": 40
     });
-    let response = get_encrypted(http, session, "friend", "/api/friend/profile/get", &params).await?;
+    let response =
+        get_encrypted(http, session, "friend", "/api/friend/profile/get", &params).await?;
     if response["error_code"].as_i64() == Some(216) {
         return Ok(None);
     }
@@ -317,7 +342,9 @@ pub(crate) async fn create_group(
     }
     let client_id = crate::client::now_ms();
     let default_name = client_id.to_string();
-    let group_name = name.filter(|name| !name.is_empty()).unwrap_or(&default_name);
+    let group_name = name
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&default_name);
     let params = json!({
         "clientId": client_id,
         "gname": group_name,
@@ -384,13 +411,15 @@ pub(crate) async fn change_group_avatar(
         file_name: "blob".into(),
         content_type: "image/jpeg",
     };
-    run_upload(http, session, &planned, bytes)
-        .await
-        .map(|_| ())
+    run_upload(http, session, &planned, bytes).await.map(|_| ())
 }
 
 /// group id → group name.
-pub(crate) async fn group_names(http: &Http, session: &Session, ids: &[String]) -> Result<HashMap<String, String>> {
+pub(crate) async fn group_names(
+    http: &Http,
+    session: &Session,
+    ids: &[String],
+) -> Result<HashMap<String, String>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -429,15 +458,28 @@ pub(crate) async fn group_info(http: &Http, session: &Session, gid: &str) -> Res
     let data = post(http, session, "group", "/api/group/getmg-v2", &params).await?;
     let info = &data["gridInfoMap"][gid];
     let (member_ids, member_names) = parse_group_members(info);
-    Ok(GroupInfo { id: gid.to_string(), name: info["name"].as_str().map(String::from), member_ids, member_names, raw: data })
+    Ok(GroupInfo {
+        id: gid.to_string(),
+        name: info["name"].as_str().map(String::from),
+        member_ids,
+        member_names,
+        raw: data,
+    })
 }
 
 /// A group's members out of one `getmg-v2` entry: all `memberIds` (a `_0` suffix dropped) and the
 /// names `currentMems` already carries (`dName`, else `zaloName`).
 fn parse_group_members(info: &Value) -> (Vec<String>, HashMap<String, String>) {
-    let strip = |v: &Value| -> Option<String> { Some(id_of(v)?.trim_end_matches("_0").to_string()).filter(|s| !s.is_empty()) };
+    let strip = |v: &Value| -> Option<String> {
+        Some(id_of(v)?.trim_end_matches("_0").to_string()).filter(|s| !s.is_empty())
+    };
     // `memberIds` is often empty: then the ids are in `memVerList` ("<uid>_<ver>")
-    let mut ids: Vec<String> = info["memberIds"].as_array().into_iter().flatten().filter_map(strip).collect();
+    let mut ids: Vec<String> = info["memberIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(strip)
+        .collect();
     if ids.is_empty() {
         ids = info["memVerList"]
             .as_array()
@@ -451,7 +493,9 @@ fn parse_group_members(info: &Value) -> (Vec<String>, HashMap<String, String>) {
     }
     let mut names = HashMap::new();
     for m in info["currentMems"].as_array().into_iter().flatten() {
-        let name = [&m["dName"], &m["zaloName"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+        let name = [&m["dName"], &m["zaloName"]]
+            .into_iter()
+            .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
         if let (Some(id), Some(n)) = (strip(&m["id"]), name) {
             names.insert(id, n.trim().to_string());
         }
@@ -463,7 +507,9 @@ fn parse_group_members(info: &Value) -> (Vec<String>, HashMap<String, String>) {
 fn parse_profiles(data: &Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for (id, p) in data["profiles"].as_object().into_iter().flatten() {
-        let name = [&p["displayName"], &p["zaloName"]].into_iter().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
+        let name = [&p["displayName"], &p["zaloName"]]
+            .into_iter()
+            .find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()));
         if let Some(n) = name {
             out.insert(id.trim_end_matches("_0").to_string(), n.trim().to_string());
         }
@@ -486,29 +532,64 @@ pub struct Member {
 /// The members of group `gid`: zca-js `getGroupInfo` for the ids and the names it carries,
 /// then `known` (uid -> name, the friends) and zca-js `getGroupMembersInfo`
 /// (`friend_pversion_map: ["<uid>_0", ...]`) for the rest. Members that stay nameless are left out.
-pub(crate) async fn group_members(http: &Http, session: &Session, gid: &str, known: &HashMap<String, String>) -> Result<Vec<Member>> {
-    let GroupInfo { member_ids: ids, member_names: mut names, .. } = group_info(http, session, gid).await?;
+pub(crate) async fn group_members(
+    http: &Http,
+    session: &Session,
+    gid: &str,
+    known: &HashMap<String, String>,
+) -> Result<Vec<Member>> {
+    let GroupInfo {
+        member_ids: ids,
+        member_names: mut names,
+        ..
+    } = group_info(http, session, gid).await?;
     for id in &ids {
         if let Some(n) = known.get(id).filter(|_| !names.contains_key(id)) {
             names.insert(id.clone(), n.clone());
         }
     }
-    let missing: Vec<&String> = ids.iter().filter(|i| !names.contains_key(*i)).take(MEMBERS_LOOKUP_MAX).collect();
+    let missing: Vec<&String> = ids
+        .iter()
+        .filter(|i| !names.contains_key(*i))
+        .take(MEMBERS_LOOKUP_MAX)
+        .collect();
     for chunk in missing.chunks(100) {
         let params = json!({"friend_pversion_map": chunk.iter().map(|i| format!("{i}_0")).collect::<Vec<_>>()});
-        if let Ok(data) = get(http, session, "profile", "/api/social/group/members", &params).await {
+        if let Ok(data) = get(
+            http,
+            session,
+            "profile",
+            "/api/social/group/members",
+            &params,
+        )
+        .await
+        {
             names.extend(parse_profiles(&data));
         }
     }
-    Ok(ids.into_iter().filter_map(|uid| names.remove(&uid).map(|name| Member { uid, name })).collect())
+    Ok(ids
+        .into_iter()
+        .filter_map(|uid| names.remove(&uid).map(|name| Member { uid, name }))
+        .collect())
 }
 
 /// Every group the account is in (zca-js getAllGroups -> gridVerMap keys).
 pub(crate) async fn all_group_ids(http: &Http, session: &Session) -> Result<Vec<String>> {
     let url = service_url(session, "group_poll", "/api/group/getlg/v4")?;
-    let res: Value = http.client.get(url).headers(api_headers()).send().await?.error_for_status()?.json().await?;
+    let res: Value = http
+        .client
+        .get(url)
+        .headers(api_headers())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let data = unwrap_response(session, res)?;
-    Ok(data["gridVerMap"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
+    Ok(data["gridVerMap"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default())
 }
 
 /// A request ready to go: which service of the session's map, the path, whether
@@ -548,7 +629,12 @@ pub(crate) struct PlannedUpload {
 }
 
 /// Run a planned upload with `bytes` as the file part.
-pub(crate) async fn run_upload(http: &Http, session: &Session, p: &PlannedUpload, bytes: Vec<u8>) -> Result<Value> {
+pub(crate) async fn run_upload(
+    http: &Http,
+    session: &Session,
+    p: &PlannedUpload,
+    bytes: Vec<u8>,
+) -> Result<Value> {
     let mut url = service_url(session, p.service, p.path)?;
     {
         let mut q = url.query_pairs_mut();
@@ -558,9 +644,14 @@ pub(crate) async fn run_upload(http: &Http, session: &Session, p: &PlannedUpload
         for (k, v) in &p.query {
             q.append_pair(k, v);
         }
-        q.append_pair("params", &crypto::encode_aes(&session.secret_key, &p.params.to_string())?);
+        q.append_pair(
+            "params",
+            &crypto::encode_aes(&session.secret_key, &p.params.to_string())?,
+        );
     }
-    let part = reqwest::multipart::Part::bytes(bytes).file_name(p.file_name.clone()).mime_str(p.content_type)?;
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(p.file_name.clone())
+        .mime_str(p.content_type)?;
     let res: Value = http
         .client
         .post(url)
@@ -594,7 +685,10 @@ pub(crate) fn client_message_type(msg_type: &str) -> i64 {
 /// zca-js `prepareQMSG`: the quoted text of a message that is not plain text (only a to-do has any).
 fn quote_text(q: &ZaloRef) -> String {
     if q.msg_type == "chat.todo" {
-        if let Some(item) = q.content["params"].as_str().and_then(|p| serde_json::from_str::<Value>(p).ok()) {
+        if let Some(item) = q.content["params"]
+            .as_str()
+            .and_then(|p| serde_json::from_str::<Value>(p).ok())
+        {
             return item["item"]["content"].as_str().unwrap_or("").to_string();
         }
     }
@@ -610,7 +704,10 @@ fn quote_attach(q: &ZaloRef) -> Option<String> {
     } else {
         let mut v = q.content.clone();
         if let Some(o) = v.as_object_mut() {
-            let (thumb, href) = (o.get("thumb").cloned().unwrap_or(Value::Null), o.get("href").cloned().unwrap_or(Value::Null));
+            let (thumb, href) = (
+                o.get("thumb").cloned().unwrap_or(Value::Null),
+                o.get("href").cloned().unwrap_or(Value::Null),
+            );
             o.insert("thumbUrl".into(), thumb);
             o.insert("oriUrl".into(), href.clone());
             o.insert("normalUrl".into(), href);
@@ -636,8 +733,18 @@ fn mention_info(text: &str, mentions: &[Mention]) -> Option<String> {
     let all: Vec<ZMention> = utf16_spans(text, mentions)
         .into_iter()
         .map(|(pos, len, m)| match &m.target {
-            MentionTarget::All => ZMention { pos, uid: "-1".into(), len, kind: 1 },
-            MentionTarget::User(uid) => ZMention { pos, uid: uid.clone(), len, kind: 0 },
+            MentionTarget::All => ZMention {
+                pos,
+                uid: "-1".into(),
+                len,
+                kind: 1,
+            },
+            MentionTarget::User(uid) => ZMention {
+                pos,
+                uid: uid.clone(),
+                len,
+                kind: 0,
+            },
         })
         .collect();
     (!all.is_empty()).then(|| serde_json::to_string(&all).unwrap_or_default())
@@ -646,7 +753,15 @@ fn mention_info(text: &str, mentions: &[Mention]) -> Option<String> {
 /// A text message, or (with `quote`) the same answering that message as a quote card
 /// (zca-js `sendMessage` -> `handleMessage`; the quote endpoint is the send one plus
 /// `/quote`). `thread_id` is a uid for DMs or the group id for groups.
-pub(crate) fn plan_text(imei: &str, thread_id: &str, thread_type: ThreadType, text: &str, client_id: i64, quote: Option<&ZaloRef>, mentions: &[Mention]) -> Planned {
+pub(crate) fn plan_text(
+    imei: &str,
+    thread_id: &str,
+    thread_type: ThreadType,
+    text: &str,
+    client_id: i64,
+    quote: Option<&ZaloRef>,
+    mentions: &[Mention],
+) -> Planned {
     let group = thread_type.is_group();
     // zca-js `handleMentions` / `isMentionsValid`: only group messages carry them
     let info = mention_info(text, mentions).filter(|_| group);
@@ -671,7 +786,13 @@ pub(crate) fn plan_text(imei: &str, thread_id: &str, thread_type: ThreadType, te
         o.insert("qmsgCliId".into(), json!(q.cli_msg_id));
         o.insert("qmsgType".into(), json!(client_message_type(&q.msg_type)));
         o.insert("qmsgTs".into(), json!(q.ts));
-        o.insert("qmsg".into(), json!(q.text().map(str::to_string).unwrap_or_else(|| quote_text(q))));
+        o.insert(
+            "qmsg".into(),
+            json!(q
+                .text()
+                .map(str::to_string)
+                .unwrap_or_else(|| quote_text(q))),
+        );
         o.insert("qmsgTTL".into(), json!(q.ttl));
         if group {
             if let Some(a) = quote_attach(q) {
@@ -679,12 +800,23 @@ pub(crate) fn plan_text(imei: &str, thread_id: &str, thread_type: ThreadType, te
             }
         }
     }
-    Planned { service, path, nretry: true, params: p }
+    Planned {
+        service,
+        path,
+        nretry: true,
+        params: p,
+    }
 }
 
 /// zca-js `forwardMessage` (text, one recipient, no `reference`): `mforward` on the
 /// `file` service. A DM carries the device id, a group does not.
-pub(crate) fn plan_forward(imei: &str, to_thread: &str, thread_type: ThreadType, text: &str, client_id: i64) -> Planned {
+pub(crate) fn plan_forward(
+    imei: &str,
+    to_thread: &str,
+    thread_type: ThreadType,
+    text: &str,
+    client_id: i64,
+) -> Planned {
     let group = thread_type.is_group();
     let cid = client_id.to_string();
     let msg_info = json!({"message": text}).to_string();
@@ -693,15 +825,30 @@ pub(crate) fn plan_forward(imei: &str, to_thread: &str, thread_type: ThreadType,
     } else {
         json!({"toIds": [{"clientId": cid, "toUid": to_thread, "ttl": 0}], "imei": imei, "ttl": 0, "msgType": "1", "totalIds": 1, "msgInfo": msg_info, "decorLog": "null"})
     };
-    Planned { service: "file", path: if group { "/api/group/mforward" } else { "/api/message/mforward" }, nretry: false, params }
+    Planned {
+        service: "file",
+        path: if group {
+            "/api/group/mforward"
+        } else {
+            "/api/message/mforward"
+        },
+        nretry: false,
+        params,
+    }
 }
 
 /// The message id of a forward that went through; Err: why one did not (`fail[].error_code`).
 pub(crate) fn forward_result(data: &Value) -> Result<Option<String>> {
     if let Some(f) = data["fail"].as_array().and_then(|a| a.first()) {
-        return Err(Error::protocol(format!("Zalo refused the forward (error {})", f["error_code"])));
+        return Err(Error::protocol(format!(
+            "Zalo refused the forward (error {})",
+            f["error_code"]
+        )));
     }
-    Ok(data["success"].as_array().and_then(|a| a.first()).and_then(|s| id_of(&s["msgId"])))
+    Ok(data["success"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|s| id_of(&s["msgId"])))
 }
 
 /// zca-js `addReaction`: `react_list[0].message` is itself JSON (the reacted message's
@@ -709,7 +856,16 @@ pub(crate) fn forward_result(data: &Value) -> Result<Option<String>> {
 /// (`toid`), a group its id and our device (`grid`, `imei`). `icon`/`r_type` of `""`/-1
 /// take the reaction back.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_reaction(imei: &str, thread_id: &str, thread_type: ThreadType, msg_id: u64, cli_msg_id: u64, icon: &str, r_type: i32, client_id: i64) -> Planned {
+pub(crate) fn plan_reaction(
+    imei: &str,
+    thread_id: &str,
+    thread_type: ThreadType,
+    msg_id: u64,
+    cli_msg_id: u64,
+    icon: &str,
+    r_type: i32,
+    client_id: i64,
+) -> Planned {
     let group = thread_type.is_group();
     let message = json!({"rMsg": [{"gMsgID": msg_id, "cMsgID": cli_msg_id, "msgType": 1}], "rIcon": icon, "rType": r_type, "source": 6}).to_string();
     let mut params = json!({"react_list": [{"message": message, "clientId": client_id}]});
@@ -721,14 +877,30 @@ pub(crate) fn plan_reaction(imei: &str, thread_id: &str, thread_type: ThreadType
             o.insert("toid".into(), json!(thread_id));
         }
     }
-    Planned { service: "reaction", path: if group { "/api/group/reaction" } else { "/api/message/reaction" }, nretry: false, params }
+    Planned {
+        service: "reaction",
+        path: if group {
+            "/api/group/reaction"
+        } else {
+            "/api/message/reaction"
+        },
+        nretry: false,
+        params,
+    }
 }
 
 /// zca-js `undo`: recall my own message `msg_id` (its client id `cli_msg_id` too). A DM
 /// names the other user (`toid`), a group its id and our device (`grid`, `visibility` 0,
 /// `imei`); `clientId` is the time. The ids go as strings, as zca-js passes the message's own
 /// (an id over 2^53 would be rounded as a JS number).
-pub(crate) fn plan_undo(imei: &str, thread_id: &str, thread_type: ThreadType, msg_id: &str, cli_msg_id: &str, client_id: i64) -> Planned {
+pub(crate) fn plan_undo(
+    imei: &str,
+    thread_id: &str,
+    thread_type: ThreadType,
+    msg_id: &str,
+    cli_msg_id: &str,
+    client_id: i64,
+) -> Planned {
     let group = thread_type.is_group();
     let mut params = json!({"msgId": msg_id, "clientId": client_id, "cliMsgIdUndo": cli_msg_id});
     if let Some(o) = params.as_object_mut() {
@@ -740,7 +912,16 @@ pub(crate) fn plan_undo(imei: &str, thread_id: &str, thread_type: ThreadType, ms
             o.insert("toid".into(), json!(thread_id));
         }
     }
-    Planned { service: if group { "group" } else { "chat" }, path: if group { "/api/group/undomsg" } else { "/api/message/undo" }, nretry: false, params }
+    Planned {
+        service: if group { "group" } else { "chat" },
+        path: if group {
+            "/api/group/undomsg"
+        } else {
+            "/api/message/undo"
+        },
+        nretry: false,
+        params,
+    }
 }
 
 #[cfg(test)]
@@ -767,7 +948,14 @@ mod tests {
                 }
             };
             let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-            let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
             while buf.len() < head_end + len {
                 let n = sock.read(&mut chunk).unwrap();
                 buf.extend_from_slice(&chunk[..n]);
@@ -790,60 +978,124 @@ mod tests {
         use base64::{engine::general_purpose::STANDARD as B64, Engine};
         let key = B64.encode([7u8; 16]);
         let (base, _rx) = serve_once(encrypted_reply(&key, inner));
-        let session = Session { uid: "1".into(), secret_key: key, ws_urls: vec![],
-            service_map: json!({"profile": [base]}), settings: Value::Null };
+        let session = Session {
+            uid: "1".into(),
+            secret_key: key,
+            ws_urls: vec![],
+            service_map: json!({"profile": [base]}),
+            settings: Value::Null,
+        };
         let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
-        get(&http, &session, "profile", "/api/social/friend/getfriends", &json!({})).await
+        get(
+            &http,
+            &session,
+            "profile",
+            "/api/social/friend/getfriends",
+            &json!({}),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn get_rejects_missing_or_malformed_wire_fields() {
         use base64::{engine::general_purpose::STANDARD as B64, Engine};
-        for wire in [json!({"error_code": 0}), json!({"error_code": 0, "data": []}),
-                     json!({"error_code": 0, "data": "not encrypted"}), json!({"data": "missing status"})] {
+        for wire in [
+            json!({"error_code": 0}),
+            json!({"error_code": 0, "data": []}),
+            json!({"error_code": 0, "data": "not encrypted"}),
+            json!({"data": "missing status"}),
+        ] {
             let key = B64.encode([7u8; 16]);
             let (base, _rx) = serve_once(wire.to_string());
-            let session = Session { uid: "1".into(), secret_key: key, ws_urls: vec![],
-                service_map: json!({"profile": [base]}), settings: Value::Null };
+            let session = Session {
+                uid: "1".into(),
+                secret_key: key,
+                ws_urls: vec![],
+                service_map: json!({"profile": [base]}),
+                settings: Value::Null,
+            };
             let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
-            assert!(get(&http, &session, "profile", "/api/social/friend/getfriends", &json!({})).await.is_err());
+            assert!(get(
+                &http,
+                &session,
+                "profile",
+                "/api/social/friend/getfriends",
+                &json!({})
+            )
+            .await
+            .is_err());
         }
     }
 
     #[tokio::test]
     async fn get_extracts_decrypted_payload_without_decrypting_twice() {
-        for data in [json!([{ "userId": "42", "displayName": "Alice" }]),
-                     json!({"profiles": {"42": {}}}), json!("plain text"), json!([])] {
-            assert_eq!(get_fixture(json!({"error_code": 0, "data": data})).await.unwrap(), data);
+        for data in [
+            json!([{ "userId": "42", "displayName": "Alice" }]),
+            json!({"profiles": {"42": {}}}),
+            json!("plain text"),
+            json!([]),
+        ] {
+            assert_eq!(
+                get_fixture(json!({"error_code": 0, "data": data}))
+                    .await
+                    .unwrap(),
+                data
+            );
         }
     }
 
     #[tokio::test]
     async fn get_reports_api_errors_and_invalid_envelopes() {
         for code in [114, 216] {
-            let error = get_fixture(json!({"error_code": code, "error_message": "refused"})).await.unwrap_err();
+            let error = get_fixture(json!({"error_code": code, "error_message": "refused"}))
+                .await
+                .unwrap_err();
             assert!(matches!(error, Error::Api { code: actual, .. } if actual == code));
         }
-        for response in [json!({"error_code": 0}), json!({"data": []}),
-                         json!({"error_code": "0", "data": []}), json!([]), Value::Null] {
-            assert!(matches!(get_fixture(response).await, Err(Error::Protocol(_))));
+        for response in [
+            json!({"error_code": 0}),
+            json!({"data": []}),
+            json!({"error_code": "0", "data": []}),
+            json!([]),
+            Value::Null,
+        ] {
+            assert!(matches!(
+                get_fixture(response).await,
+                Err(Error::Protocol(_))
+            ));
         }
     }
 
     #[tokio::test]
     async fn friends_http_path_preserves_nameless_contacts_and_rejects_malformed_data() {
         use base64::{engine::general_purpose::STANDARD as B64, Engine};
-        for data in [json!([{"userId": "42", "displayName": "Alice", "avatar": "https://example.test/alice.jpg"}, {"userId": 43}]),
-                     json!({}), Value::Null, json!([{ "displayName": "missing id" }]),
-                     json!([{ "userId": "42", "displayName": 12 }])] {
+        for data in [
+            json!([{"userId": "42", "displayName": "Alice", "avatar": "https://example.test/alice.jpg"}, {"userId": 43}]),
+            json!({}),
+            Value::Null,
+            json!([{ "displayName": "missing id" }]),
+            json!([{ "userId": "42", "displayName": 12 }]),
+        ] {
             let valid = data.as_array().is_some_and(|a| a.len() == 2);
             let key = B64.encode([8u8; 16]);
-            let (base, rx) = serve_once(encrypted_reply(&key, json!({"error_code": 0, "data": data})));
-            let session = Session { uid: "1".into(), secret_key: key, ws_urls: vec![],
-                service_map: json!({"profile": [base]}), settings: Value::Null };
+            let (base, rx) = serve_once(encrypted_reply(
+                &key,
+                json!({"error_code": 0, "data": data}),
+            ));
+            let session = Session {
+                uid: "1".into(),
+                secret_key: key,
+                ws_urls: vec![],
+                service_map: json!({"profile": [base]}),
+                settings: Value::Null,
+            };
             let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
             let result = friends(&http, &session, "IMEI").await;
-            assert!(rx.recv().unwrap().0.starts_with("GET /api/social/friend/getfriends?"));
+            assert!(rx
+                .recv()
+                .unwrap()
+                .0
+                .starts_with("GET /api/social/friend/getfriends?"));
             if valid {
                 let contacts = result.unwrap();
                 assert_eq!(contacts.len(), 2);
@@ -851,7 +1103,9 @@ mod tests {
                 assert!(contacts[1].avatar.is_empty());
                 assert_eq!(contacts[1].uid, "43");
                 assert_eq!(contacts[1].name(), None);
-            } else { assert!(result.is_err()); }
+            } else {
+                assert!(result.is_err());
+            }
         }
     }
 
@@ -861,14 +1115,26 @@ mod tests {
         for (code, encrypted) in [(216, false), (216, true), (114, false), (114, true)] {
             let key = B64.encode([9u8; 16]);
             let envelope = json!({"error_code": code, "error_message": "test"});
-            let reply = if encrypted { encrypted_reply(&key, envelope) } else { envelope.to_string() };
+            let reply = if encrypted {
+                encrypted_reply(&key, envelope)
+            } else {
+                envelope.to_string()
+            };
             let (base, _rx) = serve_once(reply);
-            let session = Session { uid: "1".into(), secret_key: key, ws_urls: vec![],
-                service_map: json!({"friend": [base]}), settings: Value::Null };
+            let session = Session {
+                uid: "1".into(),
+                secret_key: key,
+                ws_urls: vec![],
+                service_map: json!({"friend": [base]}),
+                settings: Value::Null,
+            };
             let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
             let result = find_user(&http, &session, "IMEI", "vi", "0123456789").await;
-            if code == 216 { assert_eq!(result.unwrap(), None); }
-            else { assert!(matches!(result, Err(Error::Api { code: 114, .. }))); }
+            if code == 216 {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(matches!(result, Err(Error::Api { code: 114, .. })));
+            }
         }
     }
 
@@ -942,7 +1208,10 @@ mod tests {
         let (head, _) = rx.recv().unwrap();
         assert!(head.starts_with("GET /api/friend/profile/get?"), "{head}");
         let query = query_of(&head);
-        assert_eq!((query["zpw_ver"].as_str(), query["zpw_type"].as_str()), ("685", "30"));
+        assert_eq!(
+            (query["zpw_ver"].as_str(), query["zpw_type"].as_str()),
+            ("685", "30")
+        );
         let params: Value =
             serde_json::from_str(&crypto::decode_aes(&key, &query["params"]).unwrap()).unwrap();
         assert_eq!(params["phone"], "84123456789");
@@ -974,7 +1243,10 @@ mod tests {
         let (head, body) = rx.recv().unwrap();
         assert!(head.starts_with("POST /api/friend/sendreq?"), "{head}");
         let query = query_of(&head);
-        assert_eq!((query["zpw_ver"].as_str(), query["zpw_type"].as_str()), ("685", "30"));
+        assert_eq!(
+            (query["zpw_ver"].as_str(), query["zpw_type"].as_str()),
+            ("685", "30")
+        );
         let encoded = &form_params(&body)["params"];
         let params: Value =
             serde_json::from_str(&crypto::decode_aes(&key, encoded).unwrap()).unwrap();
@@ -1021,7 +1293,10 @@ mod tests {
         let (head, body) = rx.recv().unwrap();
         assert!(head.starts_with("POST /api/group/create/v2?"), "{head}");
         let query = query_of(&head);
-        assert_eq!((query["zpw_ver"].as_str(), query["zpw_type"].as_str()), ("685", "30"));
+        assert_eq!(
+            (query["zpw_ver"].as_str(), query["zpw_type"].as_str()),
+            ("685", "30")
+        );
         let encoded = &form_params(&body)["params"];
         let params: Value =
             serde_json::from_str(&crypto::decode_aes(&key, encoded).unwrap()).unwrap();
@@ -1034,36 +1309,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_multipart_upload_goes_out_with_the_form_in_the_body_and_the_encrypted_params_in_the_query() {
+    async fn a_multipart_upload_goes_out_with_the_form_in_the_body_and_the_encrypted_params_in_the_query(
+    ) {
         use base64::{engine::general_purpose::STANDARD as B64, Engine};
         let key = B64.encode([7u8; 16]);
         let inner = json!({"error_code": 0, "data": {"photoId": 4000000000000000001i64, "normalUrl": "https://f.example.test/n.jpg"}}).to_string();
-        let reply = json!({"error_code": 0, "data": crypto::encode_aes(&key, &inner).unwrap()}).to_string();
+        let reply =
+            json!({"error_code": 0, "data": crypto::encode_aes(&key, &inner).unwrap()}).to_string();
         let (base, rx) = serve_once(reply);
-        let session = Session { uid: "1".into(), secret_key: key.clone(), ws_urls: vec![], service_map: json!({"file": [base]}), settings: Value::Null };
+        let session = Session {
+            uid: "1".into(),
+            secret_key: key.clone(),
+            ws_urls: vec![],
+            service_map: json!({"file": [base]}),
+            settings: Value::Null,
+        };
         let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
-        let req = crate::upload::plan_chunk(true, "IMEI", "1000000000000000001", User, "a b.png", 3, 1, 1, 1_700_000_000_000);
-        let got = run_upload(&http, &session, &req, vec![1, 2, 3]).await.unwrap();
+        let req = crate::upload::plan_chunk(
+            true,
+            "IMEI",
+            "1000000000000000001",
+            User,
+            "a b.png",
+            3,
+            1,
+            1,
+            1_700_000_000_000,
+        );
+        let got = run_upload(&http, &session, &req, vec![1, 2, 3])
+            .await
+            .unwrap();
         assert_eq!(got["photoId"], 4000000000000000001i64);
 
         let (head, body) = rx.recv().unwrap();
         let first = head.lines().next().unwrap();
-        assert!(first.starts_with("POST /api/message/photo_original/upload?"), "{first}");
-        let query = first.split_whitespace().nth(1).unwrap().split_once('?').unwrap().1;
-        let q: std::collections::HashMap<String, String> = reqwest::Url::parse(&format!("http://x/?{query}")).unwrap().query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-        assert_eq!((q["type"].as_str(), q["zpw_ver"].as_str(), q["zpw_type"].as_str()), ("2", "685", "30"));
+        assert!(
+            first.starts_with("POST /api/message/photo_original/upload?"),
+            "{first}"
+        );
+        let query = first
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .split_once('?')
+            .unwrap()
+            .1;
+        let q: std::collections::HashMap<String, String> =
+            reqwest::Url::parse(&format!("http://x/?{query}"))
+                .unwrap()
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+        assert_eq!(
+            (
+                q["type"].as_str(),
+                q["zpw_ver"].as_str(),
+                q["zpw_type"].as_str()
+            ),
+            ("2", "685", "30")
+        );
         // the params in the query decrypt to the plan's JSON
-        let plain: Value = serde_json::from_str(&crypto::decode_aes(&key, &q["params"]).unwrap()).unwrap();
+        let plain: Value =
+            serde_json::from_str(&crypto::decode_aes(&key, &q["params"]).unwrap()).unwrap();
         assert_eq!(plain, req.params);
         let lower = head.to_ascii_lowercase();
-        let boundary = lower.lines().find_map(|l| l.strip_prefix("content-type: multipart/form-data; boundary=")).expect("a multipart content type").to_string();
-        assert_eq!(lower.matches("content-type:").count(), 1, "one content type: {head}");
-        assert!(lower.contains("referer: https://chat.zalo.me/") && lower.contains("origin: https://chat.zalo.me"), "{head}");
+        let boundary = lower
+            .lines()
+            .find_map(|l| l.strip_prefix("content-type: multipart/form-data; boundary="))
+            .expect("a multipart content type")
+            .to_string();
+        assert_eq!(
+            lower.matches("content-type:").count(),
+            1,
+            "one content type: {head}"
+        );
+        assert!(
+            lower.contains("referer: https://chat.zalo.me/")
+                && lower.contains("origin: https://chat.zalo.me"),
+            "{head}"
+        );
         let text = String::from_utf8_lossy(&body).to_string();
-        assert!(text.to_ascii_lowercase().contains(&format!("--{boundary}")), "{text:?}");
-        assert!(text.contains("name=\"chunkContent\"; filename=\"a b.png\""), "{text:?}");
-        assert!(text.to_ascii_lowercase().contains("content-type: application/octet-stream"), "{text:?}");
-        assert!(body.windows(5).any(|w| w == [b'\n', 1, 2, 3, b'\r']), "the three bytes sit between the part head and the closing boundary");
+        assert!(
+            text.to_ascii_lowercase().contains(&format!("--{boundary}")),
+            "{text:?}"
+        );
+        assert!(
+            text.contains("name=\"chunkContent\"; filename=\"a b.png\""),
+            "{text:?}"
+        );
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("content-type: application/octet-stream"),
+            "{text:?}"
+        );
+        assert!(
+            body.windows(5).any(|w| w == [b'\n', 1, 2, 3, b'\r']),
+            "the three bytes sit between the part head and the closing boundary"
+        );
     }
 
     fn text_ref() -> ZaloRef {
@@ -1082,18 +1424,30 @@ mod tests {
     #[test]
     fn a_plain_text_is_as_before() {
         let p = plan_text("IMEI", "42", User, "hi", 77, None, &[]);
-        assert_eq!((p.service, p.path, p.nretry), ("chat", "/api/message/sms", true));
-        assert_eq!(p.params, json!({"message": "hi", "clientId": 77, "imei": "IMEI", "ttl": 0, "toid": "42"}));
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("chat", "/api/message/sms", true)
+        );
+        assert_eq!(
+            p.params,
+            json!({"message": "hi", "clientId": 77, "imei": "IMEI", "ttl": 0, "toid": "42"})
+        );
         let g = plan_text("IMEI", "2", Group, "hi", 77, None, &[]);
         assert_eq!((g.service, g.path), ("group", "/api/group/sendmsg"));
-        assert_eq!(g.params, json!({"message": "hi", "clientId": 77, "ttl": 0, "visibility": 0, "grid": "2"}));
+        assert_eq!(
+            g.params,
+            json!({"message": "hi", "clientId": 77, "ttl": 0, "visibility": 0, "grid": "2"})
+        );
     }
 
     /// The `/quote` endpoint of a DM with every `qmsg*` field zca-js sends.
     #[test]
     fn a_dm_quote_goes_to_message_quote_with_the_qmsg_fields() {
         let p = plan_text("IMEI", "42", User, "ok anh", 77, Some(&text_ref()), &[]);
-        assert_eq!((p.service, p.path, p.nretry), ("chat", "/api/message/quote", true));
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("chat", "/api/message/quote", true)
+        );
         assert_eq!(
             p.params,
             json!({
@@ -1111,14 +1465,24 @@ mod tests {
         let o = p.params.as_object().unwrap();
         assert_eq!(o["grid"], "2");
         assert_eq!(o["visibility"], 0);
-        assert!(!o.contains_key("imei") && !o.contains_key("toid") && !o.contains_key("qmsgAttach"), "a text without styles has no attach");
+        assert!(
+            !o.contains_key("imei") && !o.contains_key("toid") && !o.contains_key("qmsgAttach"),
+            "a text without styles has no attach"
+        );
         // styled text: propertyExt goes as the JSON string qmsgAttach
         let mut styled = text_ref();
         styled.property_ext = json!({"color": 0, "size": 0, "type": 0, "subType": 0, "ext": "{}"});
         let o = plan_text("IMEI", "2", Group, "ok", 77, Some(&styled), &[]).params;
-        assert_eq!(serde_json::from_str::<Value>(o["qmsgAttach"].as_str().unwrap()).unwrap(), styled.property_ext);
+        assert_eq!(
+            serde_json::from_str::<Value>(o["qmsgAttach"].as_str().unwrap()).unwrap(),
+            styled.property_ext
+        );
         // a DM never has one
-        assert!(!plan_text("IMEI", "42", User, "ok", 77, Some(&styled), &[]).params.as_object().unwrap().contains_key("qmsgAttach"));
+        assert!(!plan_text("IMEI", "42", User, "ok", 77, Some(&styled), &[])
+            .params
+            .as_object()
+            .unwrap()
+            .contains_key("qmsgAttach"));
     }
 
     #[test]
@@ -1134,11 +1498,41 @@ mod tests {
             property_ext: Value::Null,
         };
         let o = plan_text("I", "1", Group, "nice", 1, Some(&q), &[]).params;
-        assert_eq!((o["qmsgType"].clone(), o["qmsg"].clone(), o["qmsgTTL"].clone()), (json!(32), json!(""), json!(30)));
+        assert_eq!(
+            (
+                o["qmsgType"].clone(),
+                o["qmsg"].clone(),
+                o["qmsgTTL"].clone()
+            ),
+            (json!(32), json!(""), json!(30))
+        );
         let attach: Value = serde_json::from_str(o["qmsgAttach"].as_str().unwrap()).unwrap();
-        assert_eq!((attach["thumbUrl"].clone(), attach["oriUrl"].clone(), attach["normalUrl"].clone()), (json!("https://f.zdn.vn/t.jpg"), json!("https://f.zdn.vn/a.jpg"), json!("https://f.zdn.vn/a.jpg")));
+        assert_eq!(
+            (
+                attach["thumbUrl"].clone(),
+                attach["oriUrl"].clone(),
+                attach["normalUrl"].clone()
+            ),
+            (
+                json!("https://f.zdn.vn/t.jpg"),
+                json!("https://f.zdn.vn/a.jpg"),
+                json!("https://f.zdn.vn/a.jpg")
+            )
+        );
         assert_eq!(attach["title"], "");
-        for (t, n) in [("webchat", 1), ("chat.voice", 31), ("chat.sticker", 36), ("chat.doodle", 37), ("chat.recommended", 38), ("chat.link", 38), ("chat.video.msg", 44), ("share.file", 46), ("chat.gif", 49), ("chat.location.new", 43), ("whatever", 1)] {
+        for (t, n) in [
+            ("webchat", 1),
+            ("chat.voice", 31),
+            ("chat.sticker", 36),
+            ("chat.doodle", 37),
+            ("chat.recommended", 38),
+            ("chat.link", 38),
+            ("chat.video.msg", 44),
+            ("share.file", 46),
+            ("chat.gif", 49),
+            ("chat.location.new", 43),
+            ("whatever", 1),
+        ] {
             assert_eq!(client_message_type(t), n, "{t}");
         }
     }
@@ -1148,22 +1542,66 @@ mod tests {
     #[test]
     fn a_group_message_with_mentions_goes_to_the_mention_endpoint_with_mention_info() {
         let text = "@Zoë An xem 😀 @All";
-        let p = plan_text("IMEI", "2", Group, text, 77, None, &[Mention::user(0, 7, "1"), Mention::all(14, 4)]);
-        assert_eq!((p.service, p.path, p.nretry), ("group", "/api/group/mention", true));
+        let p = plan_text(
+            "IMEI",
+            "2",
+            Group,
+            text,
+            77,
+            None,
+            &[Mention::user(0, 7, "1"), Mention::all(14, 4)],
+        );
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("group", "/api/group/mention", true)
+        );
         // the same bytes JSON.stringify gives (pos/len in UTF-16 units: the emoji counts twice)
-        assert_eq!(p.params["mentionInfo"], r#"[{"pos":0,"uid":"1","len":7,"type":0},{"pos":15,"uid":"-1","len":4,"type":1}]"#);
+        assert_eq!(
+            p.params["mentionInfo"],
+            r#"[{"pos":0,"uid":"1","len":7,"type":0},{"pos":15,"uid":"-1","len":4,"type":1}]"#
+        );
         assert_eq!(p.params["message"], text);
-        assert_eq!((p.params["grid"].clone(), p.params["visibility"].clone()), (json!("2"), json!(0)));
+        assert_eq!(
+            (p.params["grid"].clone(), p.params["visibility"].clone()),
+            (json!("2"), json!(0))
+        );
         // a mention that is out of range is not sent; none left means the plain endpoint
-        let q = plan_text("IMEI", "2", Group, "hi", 77, None, &[Mention::user(0, 9, "1")]);
+        let q = plan_text(
+            "IMEI",
+            "2",
+            Group,
+            "hi",
+            77,
+            None,
+            &[Mention::user(0, 9, "1")],
+        );
         assert_eq!(q.path, "/api/group/sendmsg");
         assert!(q.params.get("mentionInfo").is_none());
         // a quote keeps the quote endpoint and carries the mentions too
-        let r = plan_text("IMEI", "2", Group, "@An ok", 77, Some(&text_ref()), &[Mention::user(0, 3, "5")]);
+        let r = plan_text(
+            "IMEI",
+            "2",
+            Group,
+            "@An ok",
+            77,
+            Some(&text_ref()),
+            &[Mention::user(0, 3, "5")],
+        );
         assert_eq!(r.path, "/api/group/quote");
-        assert_eq!(r.params["mentionInfo"], r#"[{"pos":0,"uid":"5","len":3,"type":0}]"#);
+        assert_eq!(
+            r.params["mentionInfo"],
+            r#"[{"pos":0,"uid":"5","len":3,"type":0}]"#
+        );
         // a DM never has mentions
-        let d = plan_text("IMEI", "42", User, "@An ok", 77, None, &[Mention::user(0, 3, "5")]);
+        let d = plan_text(
+            "IMEI",
+            "42",
+            User,
+            "@An ok",
+            77,
+            None,
+            &[Mention::user(0, 3, "5")],
+        );
         assert_eq!(d.path, "/api/message/sms");
         assert!(d.params.get("mentionInfo").is_none());
     }
@@ -1177,15 +1615,27 @@ mod tests {
         let (ids, names) = parse_group_members(&info);
         assert_eq!(ids, ["1", "2", "3"]);
         assert_eq!(names.get("1").map(String::as_str), Some("Zoë An"));
-        assert_eq!(names.get("2").map(String::as_str), Some("bo"), "zaloName stands in for an empty dName");
+        assert_eq!(
+            names.get("2").map(String::as_str),
+            Some("bo"),
+            "zaloName stands in for an empty dName"
+        );
         assert!(!names.contains_key("3") && !names.contains_key("9"));
         assert!(parse_group_members(&json!(null)).0.is_empty());
         // big groups: no memberIds / currentMems, the ids are in memVerList
-        let (ids, names) = parse_group_members(&json!({"memberIds": [], "currentMems": [], "memVerList": ["11_0", "22_3", ""]}));
-        assert_eq!((ids, names.len()), (vec!["11".to_string(), "22".to_string()], 0));
+        let (ids, names) = parse_group_members(
+            &json!({"memberIds": [], "currentMems": [], "memVerList": ["11_0", "22_3", ""]}),
+        );
+        assert_eq!(
+            (ids, names.len()),
+            (vec!["11".to_string(), "22".to_string()], 0)
+        );
         let profiles = json!({"profiles": {"3_0": {"displayName": "Ba", "zaloName": "x"}, "4": {"displayName": "", "zaloName": ""}}, "unchangeds_profile": []});
         let got = parse_profiles(&profiles);
-        assert_eq!((got.get("3").map(String::as_str), got.len()), (Some("Ba"), 1));
+        assert_eq!(
+            (got.get("3").map(String::as_str), got.len()),
+            (Some("Ba"), 1)
+        );
     }
 
     #[test]
@@ -1196,16 +1646,34 @@ mod tests {
             {"userId": "3", "displayName": "", "zaloName": ""}
         ]);
         let got = parse_friends(&data).unwrap();
-        assert_eq!(got.iter().map(|f| (f.uid.as_str(), f.name())).collect::<Vec<_>>(), [("1", Some("Dave")), ("2", Some("bo")), ("3", None)]);
+        assert_eq!(
+            got.iter()
+                .map(|f| (f.uid.as_str(), f.name()))
+                .collect::<Vec<_>>(),
+            [("1", Some("Dave")), ("2", Some("bo")), ("3", None)]
+        );
         assert!(parse_friends(&json!(null)).is_err());
         assert!(parse_friends(&json!([{ "displayName": "no id" }])).is_err());
     }
 
     #[test]
     fn a_dm_recall_names_the_user_and_both_ids() {
-        let p = plan_undo("IMEI", "42", User, "7000000000000000001", "1700000000123", 1700000099000);
-        assert_eq!((p.service, p.path, p.nretry), ("chat", "/api/message/undo", false));
-        assert_eq!(p.params, json!({"msgId": "7000000000000000001", "clientId": 1700000099000i64, "cliMsgIdUndo": "1700000000123", "toid": "42"}));
+        let p = plan_undo(
+            "IMEI",
+            "42",
+            User,
+            "7000000000000000001",
+            "1700000000123",
+            1700000099000,
+        );
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("chat", "/api/message/undo", false)
+        );
+        assert_eq!(
+            p.params,
+            json!({"msgId": "7000000000000000001", "clientId": 1700000099000i64, "cliMsgIdUndo": "1700000000123", "toid": "42"})
+        );
         // the big id is written exactly, not rounded as a JS double would
         assert!(p.params.to_string().contains("\"7000000000000000001\""));
     }
@@ -1213,15 +1681,24 @@ mod tests {
     #[test]
     fn a_group_recall_names_the_group_visibility_and_the_device() {
         let p = plan_undo("IMEI", "2000000000000000002", Group, "5", "6", 7);
-        assert_eq!((p.service, p.path, p.nretry), ("group", "/api/group/undomsg", false));
-        assert_eq!(p.params, json!({"msgId": "5", "clientId": 7, "cliMsgIdUndo": "6", "grid": "2000000000000000002", "visibility": 0, "imei": "IMEI"}));
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("group", "/api/group/undomsg", false)
+        );
+        assert_eq!(
+            p.params,
+            json!({"msgId": "5", "clientId": 7, "cliMsgIdUndo": "6", "grid": "2000000000000000002", "visibility": 0, "imei": "IMEI"})
+        );
         assert!(p.params.get("toid").is_none());
     }
 
     #[test]
     fn a_forward_is_mforward_on_the_file_service() {
         let p = plan_forward("IMEI", "42", User, "meeting at 3", 1700000000123);
-        assert_eq!((p.service, p.path, p.nretry), ("file", "/api/message/mforward", false));
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("file", "/api/message/mforward", false)
+        );
         assert_eq!(
             p.params,
             json!({
@@ -1231,19 +1708,50 @@ mod tests {
         );
         let g = plan_forward("IMEI", "2", Group, "x", 5);
         assert_eq!((g.service, g.path), ("file", "/api/group/mforward"));
-        assert_eq!(g.params["grids"], json!([{"clientId": "5", "grid": "2", "ttl": 0}]));
+        assert_eq!(
+            g.params["grids"],
+            json!([{"clientId": "5", "grid": "2", "ttl": 0}])
+        );
         assert!(g.params.get("imei").is_none() && g.params.get("toIds").is_none());
-        assert_eq!(forward_result(&json!({"success": [{"clientId": "5", "msgId": "99"}], "fail": []})).unwrap().as_deref(), Some("99"));
-        assert_eq!(forward_result(&json!({"success": [], "fail": []})).unwrap(), None);
-        assert!(forward_result(&json!({"success": [], "fail": [{"clientId": "5", "error_code": "114"}]})).unwrap_err().to_string().contains("114"));
+        assert_eq!(
+            forward_result(&json!({"success": [{"clientId": "5", "msgId": "99"}], "fail": []}))
+                .unwrap()
+                .as_deref(),
+            Some("99")
+        );
+        assert_eq!(
+            forward_result(&json!({"success": [], "fail": []})).unwrap(),
+            None
+        );
+        assert!(forward_result(
+            &json!({"success": [], "fail": [{"clientId": "5", "error_code": "114"}]})
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("114"));
     }
 
     #[test]
     fn a_dm_reaction_names_the_user_and_the_message_ids() {
-        let p = plan_reaction("IMEI", "42", User, 7000000000000000001, 1700000000123, "/-heart", 5, 1700000099000);
-        assert_eq!((p.service, p.path, p.nretry), ("reaction", "/api/message/reaction", false));
+        let p = plan_reaction(
+            "IMEI",
+            "42",
+            User,
+            7000000000000000001,
+            1700000000123,
+            "/-heart",
+            5,
+            1700000099000,
+        );
+        assert_eq!(
+            (p.service, p.path, p.nretry),
+            ("reaction", "/api/message/reaction", false)
+        );
         let want_msg = r#"{"rIcon":"/-heart","rMsg":[{"cMsgID":1700000000123,"gMsgID":7000000000000000001,"msgType":1}],"rType":5,"source":6}"#;
-        assert_eq!(p.params, json!({"react_list": [{"message": want_msg, "clientId": 1700000099000i64}], "toid": "42"}));
+        assert_eq!(
+            p.params,
+            json!({"react_list": [{"message": want_msg, "clientId": 1700000099000i64}], "toid": "42"})
+        );
         // the big id is written exactly, not rounded as a JS double would
         assert!(p.params.to_string().contains("7000000000000000001"));
     }
@@ -1253,11 +1761,25 @@ mod tests {
         let p = plan_reaction("IMEI", "2", Group, 5, 6, "", -1, 1);
         assert_eq!((p.service, p.path), ("reaction", "/api/group/reaction"));
         let o = p.params.as_object().unwrap();
-        assert_eq!((o["grid"].clone(), o["imei"].clone()), (json!("2"), json!("IMEI")));
+        assert_eq!(
+            (o["grid"].clone(), o["imei"].clone()),
+            (json!("2"), json!("IMEI"))
+        );
         assert!(!o.contains_key("toid"));
-        let inner: Value = serde_json::from_str(o["react_list"][0]["message"].as_str().unwrap()).unwrap();
-        assert_eq!((inner["rIcon"].clone(), inner["rType"].clone(), inner["source"].clone()), (json!(""), json!(-1), json!(6)));
-        assert_eq!(inner["rMsg"][0], json!({"gMsgID": 5, "cMsgID": 6, "msgType": 1}));
+        let inner: Value =
+            serde_json::from_str(o["react_list"][0]["message"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            (
+                inner["rIcon"].clone(),
+                inner["rType"].clone(),
+                inner["source"].clone()
+            ),
+            (json!(""), json!(-1), json!(6))
+        );
+        assert_eq!(
+            inner["rMsg"][0],
+            json!({"gMsgID": 5, "cMsgID": 6, "msgType": 1})
+        );
     }
 
     #[test]

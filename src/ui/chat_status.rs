@@ -2,15 +2,15 @@ use gtk4::prelude::*;
 use gtk4::{Align, Box, Button, Label, Orientation, Stack};
 use libadwaita as adw;
 
-/// The visible synchronization status of a single conversation.
+/// The visible load status of a single conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatStatus {
     /// Disk restore is running for this conversation.
     LoadingCache,
     /// Initial history page is in flight (opened a conversation with no messages yet).
-    SyncingInitial,
+    LoadingHistory,
     /// Scroll-up pagination is in flight.
-    SyncingOlder,
+    LoadingOlder,
     /// The initial page answered empty/failed, and a listener may still deliver
     /// realtime messages. No more automatic paging is scheduled for now.
     WaitingForRealtime,
@@ -26,8 +26,8 @@ impl ChatStatus {
     pub fn text(&self) -> &'static str {
         match self {
             ChatStatus::LoadingCache => "Loading cached messages…",
-            ChatStatus::SyncingInitial => "Syncing messages…",
-            ChatStatus::SyncingOlder => "Syncing older messages…",
+            ChatStatus::LoadingHistory => "Loading messages…",
+            ChatStatus::LoadingOlder => "Loading older messages…",
             ChatStatus::WaitingForRealtime => "Waiting for messages…",
             ChatStatus::NoMessages => "No messages yet",
             ChatStatus::HistoryFailed { is_initial: true } => "Failed to load history",
@@ -51,7 +51,7 @@ impl ChatStatusWidget {
     pub fn new() -> Self {
         let spinner = gtk4::Spinner::new();
         spinner.set_size_request(32, 32);
-        let loading_label = Label::new(Some("Syncing messages…"));
+        let loading_label = Label::new(Some("Loading messages…"));
         loading_label.add_css_class("dim-label");
 
         let loading = Box::new(Orientation::Vertical, 12);
@@ -96,8 +96,8 @@ impl ChatStatusWidget {
     pub fn set_status(&self, status: ChatStatus) {
         match status {
             ChatStatus::LoadingCache
-            | ChatStatus::SyncingInitial
-            | ChatStatus::SyncingOlder
+            | ChatStatus::LoadingHistory
+            | ChatStatus::LoadingOlder
             | ChatStatus::WaitingForRealtime => {
                 self.stack.set_visible_child_name("loading");
                 if matches!(status, ChatStatus::WaitingForRealtime) {
@@ -139,8 +139,8 @@ mod tests {
     #[test]
     fn test_status_text() {
         assert_eq!(ChatStatus::LoadingCache.text(), "Loading cached messages…");
-        assert_eq!(ChatStatus::SyncingInitial.text(), "Syncing messages…");
-        assert_eq!(ChatStatus::SyncingOlder.text(), "Syncing older messages…");
+        assert_eq!(ChatStatus::LoadingHistory.text(), "Loading messages…");
+        assert_eq!(ChatStatus::LoadingOlder.text(), "Loading older messages…");
         assert_eq!(
             ChatStatus::WaitingForRealtime.text(),
             "Waiting for messages…"

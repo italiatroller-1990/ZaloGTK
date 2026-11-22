@@ -79,9 +79,9 @@ async fn load_login_version(http: &Http) -> Result<String> {
         .text()
         .await?;
     let re = regex::Regex::new(r"https://stc-zlogin\.zdn\.vn/main-([\d.]+)\.js")?;
-    re.captures(&html)
-        .map(|c| c[1].to_string())
-        .ok_or_else(|| Error::protocol("cannot find login version on id.zalo.me (page layout changed?)"))
+    re.captures(&html).map(|c| c[1].to_string()).ok_or_else(|| {
+        Error::protocol("cannot find login version on id.zalo.me (page layout changed?)")
+    })
 }
 
 /// Long-poll endpoint: server answers `error_code == 8` while still waiting.
@@ -181,7 +181,11 @@ pub(crate) async fn login_qr(http: &Http, mut on: impl FnMut(QrEvent)) -> Result
         let image = data["image"].as_str().unwrap_or_default();
         let b64 = image.trim_start_matches("data:image/png;base64,");
         let png = B64.decode(b64)?;
-        on(QrEvent::Generated { png, data_url: format!("data:image/png;base64,{b64}"), expires_in: QR_TTL });
+        on(QrEvent::Generated {
+            png,
+            data_url: format!("data:image/png;base64,{b64}"),
+            expires_in: QR_TTL,
+        });
 
         match tokio::time::timeout(QR_TTL, wait_scan_and_confirm(http, v, &code, &mut on)).await {
             Err(_) => on(QrEvent::Expired),
@@ -193,7 +197,9 @@ pub(crate) async fn login_qr(http: &Http, mut on: impl FnMut(QrEvent)) -> Result
         }
     }
     if !scanned {
-        return Err(Error::Auth(format!("QR expired {MAX_QR_ATTEMPTS} times, giving up")));
+        return Err(Error::Auth(format!(
+            "QR expired {MAX_QR_ATTEMPTS} times, giving up"
+        )));
     }
 
     // Establishes the chat.zalo.me session cookies (follows redirects).
@@ -220,7 +226,10 @@ pub(crate) async fn login_qr(http: &Http, mut on: impl FnMut(QrEvent)) -> Result
         .json()
         .await?;
     if info["data"]["logged"].as_bool() != Some(true) {
-        return Err(Error::Auth(format!("session not logged in after QR: {}", brief(&info))));
+        return Err(Error::Auth(format!(
+            "session not logged in after QR: {}",
+            brief(&info)
+        )));
     }
     Ok(())
 }

@@ -27,6 +27,11 @@
   <url type="homepage">https://github.com/italiatroller/ZaloGTK</url>
   <url type="bugtracker">https://github.com/italiatroller/ZaloGTK/issues</url>
   <releases>
+    <release version="0.1.1" type="development" date="2026-11-22">
+      <description>
+        <p>Bounded message windows, search of saved history, reliable sticker search and Flatpak packaging.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-19"/>
   </releases>
 </component>

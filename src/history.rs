@@ -18,13 +18,81 @@ pub const MAX_QUIET_PAGES: u32 = 3;
 /// Failed requests in a row before automatic paging stops for a conversation.
 pub const MAX_FAILURES: u32 = 3;
 
-/// Why a global page request was sent: the initial synchronization when a
-/// conversation is opened, or scroll-up pagination for older messages. The
-/// visible synchronization status distinguishes the two.
+/// Why a global page request was sent: the first request when a conversation
+/// opens, or scroll-up pagination for older messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReqKind {
+    Catchup,
     Initial,
     Older,
+}
+
+/// Reconnect paging uses its own cursor and budget, preserving scroll-up state.
+#[derive(Debug, Clone)]
+pub struct Catchup {
+    initial_page: bool,
+    pub since_ts: i64,
+    pub newest_ts: i64,
+    pub cursor: Option<String>,
+    pub pages: u32,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchupProgress {
+    Continue,
+    Complete,
+    Paused,
+}
+
+impl Catchup {
+    pub fn new(since_ts: i64) -> Self {
+        Self {
+            initial_page: false,
+            since_ts,
+            newest_ts: since_ts,
+            cursor: None,
+            pages: 0,
+            paused: false,
+        }
+    }
+
+    /// A new account establishes its first checkpoint from the newest page.
+    pub fn initial() -> Self {
+        Self {
+            initial_page: true,
+            ..Self::new(0)
+        }
+    }
+
+    pub fn observe<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = (&'a str, i64)>,
+    ) -> CatchupProgress {
+        let mut oldest: Option<(&str, i64)> = None;
+        for (id, ts) in messages {
+            self.newest_ts = self.newest_ts.max(ts);
+            if oldest.is_none_or(|(_, oldest_ts)| ts < oldest_ts) {
+                oldest = Some((id, ts));
+            }
+        }
+        self.pages += 1;
+        let Some((id, ts)) = oldest else {
+            return CatchupProgress::Complete;
+        };
+        let repeated = self.cursor.as_deref() == Some(id);
+        self.cursor = Some(id.to_string());
+        // Continue through equal timestamps so overlapping pages cannot hide messages.
+        if self.initial_page || ts < self.since_ts {
+            return CatchupProgress::Complete;
+        }
+        if repeated || self.pages >= MAX_TYPE_PAGES {
+            self.paused = true;
+            CatchupProgress::Paused
+        } else {
+            CatchupProgress::Continue
+        }
+    }
 }
 
 /// Per-conversation history progress. Cursors and flags only; messages live in
@@ -145,7 +213,7 @@ pub struct TypeHistory {
     pub exhausted: bool,
     /// The conversation the in-flight page was requested for.
     pub inflight_for: Option<String>,
-    /// Why the in-flight page was requested (initial sync vs. scroll-up).
+    /// Why the in-flight page was requested (open vs. scroll-up).
     pub inflight_kind: Option<ReqKind>,
 }
 
@@ -221,6 +289,47 @@ impl HistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catchup_covers_equal_timestamps_and_pauses_without_completing_the_gap() {
+        let mut recovery = Catchup::new(100);
+        assert_eq!(
+            recovery.observe([("new", 300), ("boundary-a", 100)]),
+            CatchupProgress::Continue
+        );
+        assert_eq!(
+            recovery.observe([("boundary-b", 100)]),
+            CatchupProgress::Continue
+        );
+        assert_eq!(recovery.observe([("older", 99)]), CatchupProgress::Complete);
+        assert_eq!(recovery.newest_ts, 300);
+        let mut recovery = Catchup::new(100);
+        for page in 0..MAX_TYPE_PAGES {
+            let id = format!("page-{page}");
+            let progress = recovery.observe([(id.as_str(), 300)]);
+            assert_eq!(
+                progress,
+                if page + 1 == MAX_TYPE_PAGES {
+                    CatchupProgress::Paused
+                } else {
+                    CatchupProgress::Continue
+                }
+            );
+        }
+        assert_eq!(recovery.since_ts, 100);
+        assert!(recovery.paused);
+        recovery.pages = 0;
+        recovery.paused = false;
+        assert_eq!(recovery.observe([("older", 99)]), CatchupProgress::Complete);
+    }
+
+    #[test]
+    fn repeated_catchup_cursor_pauses_and_empty_history_completes() {
+        let mut recovery = Catchup::new(0);
+        assert_eq!(recovery.observe([("same", 100)]), CatchupProgress::Continue);
+        assert_eq!(recovery.observe([("same", 100)]), CatchupProgress::Paused);
+        assert_eq!(Catchup::new(0).observe([]), CatchupProgress::Complete);
+    }
 
     #[test]
     fn first_page_requested_and_resolved() {

@@ -55,6 +55,14 @@ pub struct ReactionEntry {
     pub icon: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct MessageSummary {
+    pub ts: i64,
+    pub name: String,
+    pub preview: String,
+    pub is_self: bool,
+}
+
 /// One conversation's messages and history progress.
 #[derive(Debug)]
 pub struct Thread {
@@ -72,6 +80,9 @@ pub struct Thread {
     receipts: HashMap<String, Receipt>,
     /// Reactions per message id (one entry per person).
     reactions: HashMap<String, Vec<ReactionEntry>>,
+    pub summary: Option<MessageSummary>,
+    pub unread_total: Option<usize>,
+    saved: HashSet<String>,
 }
 
 impl Thread {
@@ -85,6 +96,9 @@ impl Thread {
             last_read_ts: 0,
             receipts: HashMap::new(),
             reactions: HashMap::new(),
+            summary: None,
+            unread_total: None,
+            saved: HashSet::new(),
         }
     }
 
@@ -108,6 +122,23 @@ impl Thread {
         }
         // Keep ts ascending; equal timestamps keep arrival order (stable).
         let idx = self.messages.partition_point(|old| old.ts <= m.ts);
+        let newer = self.summary.as_ref().is_none_or(|last| m.ts >= last.ts);
+        if newer {
+            if !m.is_self && m.ts > self.last_read_ts {
+                if let Some(total) = &mut self.unread_total {
+                    *total += 1;
+                }
+            }
+            self.summary = Some(MessageSummary {
+                ts: m.ts,
+                name: m.d_name.clone(),
+                is_self: m.is_self,
+                preview: preview_text(&m.content, m.is_self)
+                    .chars()
+                    .take(160)
+                    .collect(),
+            });
+        }
         if m.is_self {
             // Our own messages start at "sent" until receipts arrive.
             self.receipts
@@ -121,12 +152,43 @@ impl Thread {
 
     /// Remove a message (recall / undo). True when it was present.
     pub fn remove(&mut self, msg_id: &str) -> bool {
+        let removed = self
+            .messages
+            .iter()
+            .find(|m| m.msg_id == msg_id)
+            .map(|m| (m.cli_msg_id.clone(), m.ts, m.is_self));
         let before = self.messages.len();
         self.messages.retain(|m| m.msg_id != msg_id);
         if self.messages.len() == before {
             return false;
         }
         self.seen.remove(&format!("id:{msg_id}"));
+        if let Some((cli_id, ts, is_self)) = removed {
+            self.seen.remove(&format!("cli:{cli_id}"));
+            self.saved.remove(msg_id);
+            self.receipts.remove(msg_id);
+            self.reactions.remove(msg_id);
+            if !is_self && ts > self.last_read_ts {
+                if let Some(unread) = &mut self.unread_total {
+                    *unread = unread.saturating_sub(1);
+                }
+            }
+            if self
+                .summary
+                .as_ref()
+                .is_some_and(|summary| summary.ts == ts)
+            {
+                self.summary = self.messages.last().map(|m| MessageSummary {
+                    ts: m.ts,
+                    name: m.d_name.clone(),
+                    preview: preview_text(&m.content, m.is_self)
+                        .chars()
+                        .take(160)
+                        .collect(),
+                    is_self: m.is_self,
+                });
+            }
+        }
         self.sync_oldest();
         true
     }
@@ -142,6 +204,9 @@ impl Thread {
     /// Messages the user has not seen yet (incoming, newer than the last-read
     /// cursor).
     pub fn unread_count(&self) -> usize {
+        if let Some(total) = self.unread_total {
+            return total;
+        }
         self.messages
             .iter()
             .filter(|m| !m.is_self && m.ts > self.last_read_ts)
@@ -151,6 +216,10 @@ impl Thread {
     /// Everything up to the newest message is now read. Returns the new
     /// last-read timestamp (0 when the thread has no messages).
     pub fn mark_read(&mut self) -> i64 {
+        if let Some(summary) = &self.summary {
+            self.last_read_ts = self.last_read_ts.max(summary.ts);
+        }
+        self.unread_total = Some(0);
         match self.messages.last() {
             Some(last) => {
                 if last.ts > self.last_read_ts {
@@ -158,7 +227,7 @@ impl Thread {
                 }
                 self.last_read_ts
             }
-            None => 0,
+            None => self.last_read_ts,
         }
     }
 
@@ -221,20 +290,91 @@ impl Thread {
                 .any(|m| m.msg_id == msg_id && m.is_self)
     }
 
-    /// The reactions of one message as serializable JSON for the cache.
-    pub fn reactions_json(&self, msg_id: &str) -> serde_json::Value {
-        serde_json::Value::Array(
-            self.reactions_of(msg_id)
-                .iter()
-                .map(|r| serde_json::json!({ "u": r.user_id, "i": r.icon }))
-                .collect(),
-        )
-    }
-
     /// Keep the per-conversation oldest-message cursor in step with the
     /// actual message list (covers cache merges and recalls too).
     fn sync_oldest(&mut self) {
         self.history.oldest_msg_id = self.messages.first().map(|m| m.msg_id.clone());
+    }
+
+    pub fn mark_saved(&mut self, msg_id: &str) {
+        if self.contains_msg(msg_id) {
+            self.saved.insert(msg_id.to_string());
+        }
+    }
+
+    /// Evict only messages acknowledged by SQLite. Unsaved messages stay available.
+    pub fn trim_saved(&mut self, limit: usize, keep_oldest: bool) -> bool {
+        if self.messages.len() <= limit {
+            return false;
+        }
+        let unread = self.unread_count();
+        let mut remaining = self.messages.len() - limit;
+        let mut remove = HashSet::new();
+        let order: Box<dyn Iterator<Item = &ZaloMessage>> = if keep_oldest {
+            Box::new(self.messages.iter().rev())
+        } else {
+            Box::new(self.messages.iter())
+        };
+        for message in order {
+            if remaining == 0 {
+                break;
+            }
+            if self.saved.contains(&message.msg_id) {
+                remove.insert(message.msg_id.clone());
+                remaining -= 1;
+            }
+        }
+        if remove.is_empty() {
+            return false;
+        }
+        self.messages.retain(|m| !remove.contains(&m.msg_id));
+        self.saved.retain(|id| !remove.contains(id));
+        self.receipts.retain(|id, _| !remove.contains(id));
+        self.reactions.retain(|id, _| !remove.contains(id));
+        self.seen.clear();
+        for m in &self.messages {
+            self.seen.insert(format!("id:{}", m.msg_id));
+            if !m.cli_msg_id.is_empty() {
+                self.seen.insert(format!("cli:{}", m.cli_msg_id));
+            }
+        }
+        self.unread_total = Some(unread);
+        self.cache_loaded = false;
+        self.sync_oldest();
+        true
+    }
+}
+
+pub fn preview_text(content: &zca_rust::Content, is_self: bool) -> String {
+    let body = match content {
+        zca_rust::Content::Text(t) => t.clone(),
+        zca_rust::Content::Sticker(_) => "[Sticker]".into(),
+        zca_rust::Content::Gif(_) => "[GIF]".into(),
+        zca_rust::Content::Attachment(a) => match a.kind {
+            zca_rust::AttachmentKind::Image => "[Photo]".into(),
+            zca_rust::AttachmentKind::Video => "[Video]".into(),
+            zca_rust::AttachmentKind::Audio => "[Voice message]".into(),
+            zca_rust::AttachmentKind::File => a
+                .card
+                .title
+                .as_deref()
+                .map(|t| format!("[File] {t}"))
+                .unwrap_or_else(|| "[File]".into()),
+            _ => "[Attachment]".into(),
+        },
+        zca_rust::Content::Link(c) => c.title.as_deref().unwrap_or("[Link]").to_string(),
+        zca_rust::Content::Call {
+            duration_secs: Some(s),
+        } => format!("[Call] {}:{:02}", s / 60, s % 60),
+        zca_rust::Content::Call { .. } => "[Call]".into(),
+        zca_rust::Content::Notice { title } => format!("[{title}]"),
+        // `Content` is non-exhaustive upstream.
+        _ => "[Unsupported message]".into(),
+    };
+    if is_self {
+        format!("You: {body}")
+    } else {
+        body
     }
 }
 
@@ -242,6 +382,28 @@ impl Thread {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn trimming_retains_unsaved_messages_summary_and_unread_count() {
+        let mut thread = Thread::new(ThreadType::User);
+        for i in 0..1000 {
+            thread.insert(msg(&i.to_string(), i + 1, "hello"));
+            if i != 0 {
+                thread.mark_saved(&i.to_string());
+            }
+        }
+        let unread = thread.unread_count();
+        assert!(thread.trim_saved(20, false));
+        assert_eq!(thread.messages.len(), 20);
+        assert_eq!(thread.messages[0].msg_id, "0");
+        assert_eq!(thread.summary.as_ref().unwrap().ts, 1000);
+        assert_eq!(thread.unread_count(), unread);
+        assert_eq!(thread.seen.len(), 40);
+        assert!(thread.trim_saved(0, true));
+        assert_eq!(thread.messages.len(), 1);
+        assert_eq!(thread.mark_read(), 1000);
+        assert_eq!(thread.unread_count(), 0);
+    }
 
     fn msg(id: &str, ts: i64, text: &str) -> ZaloMessage {
         let raw = json!({

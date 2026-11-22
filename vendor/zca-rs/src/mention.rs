@@ -29,12 +29,20 @@ pub struct Mention {
 impl Mention {
     /// A tag of member `uid`.
     pub fn user(start: usize, len: usize, uid: impl Into<String>) -> Self {
-        Mention { start, len, target: MentionTarget::User(uid.into()) }
+        Mention {
+            start,
+            len,
+            target: MentionTarget::User(uid.into()),
+        }
     }
 
     /// An @All tag.
     pub fn all(start: usize, len: usize) -> Self {
-        Mention { start, len, target: MentionTarget::All }
+        Mention {
+            start,
+            len,
+            target: MentionTarget::All,
+        }
     }
 }
 
@@ -61,7 +69,10 @@ fn clean<'a>(text: &str, mentions: &'a [Mention]) -> Vec<&'a Mention> {
 }
 
 /// [`clean`]ed mentions as `(UTF-16 offset, UTF-16 length, mention)`.
-pub(crate) fn utf16_spans<'a>(text: &str, mentions: &'a [Mention]) -> Vec<(usize, usize, &'a Mention)> {
+pub(crate) fn utf16_spans<'a>(
+    text: &str,
+    mentions: &'a [Mention],
+) -> Vec<(usize, usize, &'a Mention)> {
     // units[i] = UTF-16 offset of char i
     let mut units = Vec::with_capacity(text.len() + 1);
     let mut at = 0;
@@ -70,7 +81,10 @@ pub(crate) fn utf16_spans<'a>(text: &str, mentions: &'a [Mention]) -> Vec<(usize
         at += c.len_utf16();
     }
     units.push(at);
-    clean(text, mentions).into_iter().map(|m| (units[m.start], units[m.start + m.len] - units[m.start], m)).collect()
+    clean(text, mentions)
+        .into_iter()
+        .map(|m| (units[m.start], units[m.start + m.len] - units[m.start], m))
+        .collect()
 }
 
 #[cfg(test)]
@@ -81,10 +95,19 @@ mod tests {
     fn spans_are_utf16_and_bad_mentions_are_dropped() {
         let text = "@Zoë An xem 😀 @All";
         let ms = [Mention::user(0, 7, "1"), Mention::all(14, 4)];
-        let got: Vec<_> = utf16_spans(text, &ms).into_iter().map(|(p, l, _)| (p, l)).collect();
+        let got: Vec<_> = utf16_spans(text, &ms)
+            .into_iter()
+            .map(|(p, l, _)| (p, l))
+            .collect();
         assert_eq!(got, [(0, 7), (15, 4)], "the emoji counts twice");
         // out of range, empty, no id, overlapping
-        let bad = [Mention::user(0, 99, "1"), Mention::user(0, 0, "1"), Mention::user(0, 2, ""), Mention::user(0, 4, "1"), Mention::user(2, 4, "2")];
+        let bad = [
+            Mention::user(0, 99, "1"),
+            Mention::user(0, 0, "1"),
+            Mention::user(0, 2, ""),
+            Mention::user(0, 4, "1"),
+            Mention::user(2, 4, "2"),
+        ];
         let got = utf16_spans(text, &bad);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].2, &Mention::user(0, 4, "1"));

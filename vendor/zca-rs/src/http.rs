@@ -121,7 +121,10 @@ mod tests {
     fn multipart_headers_leave_the_content_type_to_the_form() {
         let h = multipart_headers();
         assert!(h.get(CONTENT_TYPE).is_none());
-        assert_eq!((&h[REFERER], &h[ACCEPT]), (&api_headers()[REFERER], &api_headers()[ACCEPT]));
+        assert_eq!(
+            (&h[REFERER], &h[ACCEPT]),
+            (&api_headers()[REFERER], &api_headers()[ACCEPT])
+        );
     }
 
     #[test]

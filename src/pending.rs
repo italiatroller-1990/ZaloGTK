@@ -13,6 +13,27 @@ pub const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 /// before reading, so oversized files are refused without buffering them.
 pub const MAX_PENDING_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
+fn readers() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static READERS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    READERS
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
+        .clone()
+}
+
+pub async fn read_permit() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    readers()
+        .acquire_owned()
+        .await
+        .map_err(|_| "attachment reader stopped".into())
+}
+
+pub fn try_read_permit() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    readers()
+        .try_acquire_owned()
+        .map_err(|_| "Attachment readers are busy; try again shortly".into())
+}
+
 /// Whether a MIME type should use a decoded image preview rather than the
 /// generic symbolic file icon.
 pub fn is_image_mime(mime: &str) -> bool {
@@ -101,7 +122,7 @@ pub struct PendingAttachment {
     pub mime: String,
     /// The raw image bytes, kept until the upload succeeds or the item is
     /// removed — no temporary file is written.
-    pub bytes: Vec<u8>,
+    pub bytes: std::sync::Arc<[u8]>,
     pub state: PendingState,
 }
 
@@ -154,7 +175,7 @@ impl PendingList {
             id,
             name,
             mime,
-            bytes,
+            bytes: bytes.into(),
             state: PendingState::Ready,
         });
         Ok(id)

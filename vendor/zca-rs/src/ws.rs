@@ -13,8 +13,8 @@ use crate::events::{cmd, decode_event_data, encode_frame, parse_frame};
 use crate::http::Http;
 use crate::message::{Delivered, Seen, ThreadType, Undo, ZaloMessage};
 use crate::react::Reaction;
-use crate::upload::{file_done_events, FileWaiters};
 use crate::session::{Session, API_TYPE, API_VERSION};
+use crate::upload::{file_done_events, FileWaiters};
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use std::pin::Pin;
@@ -30,6 +30,20 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Event {
+    /// A server-side terminal stop. Followed by the legacy `Stopped` event.
+    TerminalStopped {
+        /// Why the server permanently stopped this listener.
+        reason: String,
+    },
+    /// A locally correlated history response requested with `history_tracked`.
+    HistoryPage {
+        /// The requested thread kind.
+        thread_type: ThreadType,
+        /// The caller's local request token.
+        request_id: u64,
+        /// The complete decoded page.
+        messages: Vec<ZaloMessage>,
+    },
     /// The websocket is up (also after every reconnect).
     Connected,
     /// A direct message (ours too, echoed back from this or another device).
@@ -87,20 +101,31 @@ pub struct ReconnectPolicy {
 impl Default for ReconnectPolicy {
     /// Forever, 2 s first, then 4 s, 8 s ... up to 60 s.
     fn default() -> Self {
-        ReconnectPolicy { max_attempts: None, initial_delay: Duration::from_secs(2), max_delay: Duration::from_secs(60) }
+        ReconnectPolicy {
+            max_attempts: None,
+            initial_delay: Duration::from_secs(2),
+            max_delay: Duration::from_secs(60),
+        }
     }
 }
 
 impl ReconnectPolicy {
     /// Never reconnect: the first drop ends the listener.
     pub fn never() -> Self {
-        ReconnectPolicy { max_attempts: Some(0), ..Self::default() }
+        ReconnectPolicy {
+            max_attempts: Some(0),
+            ..Self::default()
+        }
     }
 
     /// The wait before retry number `attempt` (1-based).
     fn delay(&self, attempt: u32) -> Duration {
-        let factor = 1u32.checked_shl(attempt.saturating_sub(1).min(16)).unwrap_or(u32::MAX);
-        self.initial_delay.saturating_mul(factor).min(self.max_delay)
+        let factor = 1u32
+            .checked_shl(attempt.saturating_sub(1).min(16))
+            .unwrap_or(u32::MAX);
+        self.initial_delay
+            .saturating_mul(factor)
+            .min(self.max_delay)
     }
 }
 
@@ -136,7 +161,12 @@ impl Stream for Listener {
 /// A request to the running listener.
 #[derive(Debug)]
 pub(crate) enum Cmd {
-    RequestOld { thread_type: ThreadType, last_id: Option<String> },
+    RequestOld {
+        thread_type: ThreadType,
+        last_id: Option<String>,
+        request_id: Option<u64>,
+    },
+    ResetConnection,
 }
 
 pub(crate) type CmdSender = mpsc::Sender<Cmd>;
@@ -162,7 +192,13 @@ const STABLE: Duration = Duration::from_secs(30);
 
 /// Spawn the listener task (needs a running tokio runtime). Dropping the returned
 /// [`Listener`] (or the sender) stops it.
-pub(crate) fn spawn(http: &Http, session: &Session, user_agent: &str, opts: ListenOptions, waiters: Arc<FileWaiters>) -> Result<(Listener, CmdSender)> {
+pub(crate) fn spawn(
+    http: &Http,
+    session: &Session,
+    user_agent: &str,
+    opts: ListenOptions,
+    waiters: Arc<FileWaiters>,
+) -> Result<(Listener, CmdSender)> {
     if session.ws_urls.is_empty() {
         return Err(Error::protocol("login gave no websocket endpoints"));
     }
@@ -182,8 +218,27 @@ pub(crate) fn spawn(http: &Http, session: &Session, user_agent: &str, opts: List
         let mut endpoint = 0usize;
         loop {
             let started = tokio::time::Instant::now();
-            let res = run_once(&urls[endpoint % urls.len()], &cookie, &ua, &uid, ping_ms, &ev_tx, &mut cmd_rx, &waiters).await;
+            let res = run_once(
+                &urls[endpoint % urls.len()],
+                &cookie,
+                &ua,
+                &uid,
+                ping_ms,
+                &ev_tx,
+                &mut cmd_rx,
+                &waiters,
+            )
+            .await;
             let reason = match res {
+                Ok(Stop::Terminal(why)) => {
+                    let _ = ev_tx
+                        .send(Event::TerminalStopped {
+                            reason: why.clone(),
+                        })
+                        .await;
+                    let _ = ev_tx.send(Event::Stopped { reason: why }).await;
+                    return;
+                }
                 Ok(Stop::Final(why)) => {
                     let _ = ev_tx.send(Event::Stopped { reason: why }).await;
                     return;
@@ -195,14 +250,22 @@ pub(crate) fn spawn(http: &Http, session: &Session, user_agent: &str, opts: List
                     format!("{why}")
                 }
             };
-            let _ = ev_tx.send(Event::Disconnected { reason: reason.clone() }).await;
+            let _ = ev_tx
+                .send(Event::Disconnected {
+                    reason: reason.clone(),
+                })
+                .await;
             if started.elapsed() >= STABLE {
                 attempt = 0;
             }
             attempt += 1;
             endpoint += 1; // rotate
             if opts.reconnect.max_attempts.is_some_and(|max| attempt > max) {
-                let _ = ev_tx.send(Event::Stopped { reason: format!("not reconnecting: {reason}") }).await;
+                let _ = ev_tx
+                    .send(Event::Stopped {
+                        reason: format!("not reconnecting: {reason}"),
+                    })
+                    .await;
                 return;
             }
             let delay = opts.reconnect.delay(attempt);
@@ -219,10 +282,18 @@ pub(crate) fn spawn(http: &Http, session: &Session, user_agent: &str, opts: List
 enum Stop {
     Closed(Error),
     Final(String),
+    Terminal(String),
 }
 
 /// The items of a `msgs` / `groupMsgs` list as events: recalls take a message back, the rest are messages.
-async fn send_messages(ev: &mpsc::Sender<Event>, list: &Value, thread_type: ThreadType, uid: &str, history: bool) {
+async fn send_messages(
+    ev: &mpsc::Sender<Event>,
+    list: &Value,
+    thread_type: ThreadType,
+    uid: &str,
+    history: bool,
+    request_id: Option<u64>,
+) {
     let mut page: Vec<ZaloMessage> = Vec::new();
     for raw in list.as_array().into_iter().flatten() {
         if let Some(u) = Undo::from_json(raw, thread_type, uid) {
@@ -231,12 +302,29 @@ async fn send_messages(ev: &mpsc::Sender<Event>, list: &Value, thread_type: Thre
             if history {
                 page.push(m);
             } else {
-                let _ = ev.send(if thread_type.is_group() { Event::GroupMessage(m) } else { Event::Message(m) }).await;
+                let _ = ev
+                    .send(if thread_type.is_group() {
+                        Event::GroupMessage(m)
+                    } else {
+                        Event::Message(m)
+                    })
+                    .await;
             }
         }
     }
     if history {
-        let _ = ev.send(Event::History { thread_type, messages: page }).await;
+        let event = match request_id {
+            Some(request_id) => Event::HistoryPage {
+                thread_type,
+                request_id,
+                messages: page,
+            },
+            None => Event::History {
+                thread_type,
+                messages: page,
+            },
+        };
+        let _ = ev.send(event).await;
     }
 }
 
@@ -255,15 +343,23 @@ async fn run_once(
     h.insert("origin", HeaderValue::from_static("https://chat.zalo.me"));
     h.insert("user-agent", HeaderValue::from_str(ua)?);
     h.insert("cookie", HeaderValue::from_str(cookie)?);
-    h.insert("accept-language", HeaderValue::from_static("vi-VN,vi;q=0.9,en-US;q=0.6"));
+    h.insert(
+        "accept-language",
+        HeaderValue::from_static("vi-VN,vi;q=0.9,en-US;q=0.6"),
+    );
     h.insert("cache-control", HeaderValue::from_static("no-cache"));
     h.insert("pragma", HeaderValue::from_static("no-cache"));
-    let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+    let (ws, _) = tokio::select! {
+        _ = ev.closed() => return Ok(Stop::Final("listener dropped".into())),
+        connected = tokio_tungstenite::connect_async(req) => connected?,
+    };
     let (mut tx, mut rx) = ws.split();
     let _ = ev.send(Event::Connected).await;
 
     let mut cipher_key: Option<String> = None;
     let mut req_id = 0u64;
+    let mut pending_history: std::collections::HashMap<ThreadType, Option<u64>> =
+        std::collections::HashMap::new();
     let mut ping = tokio::time::interval(Duration::from_millis(ping_ms));
     ping.tick().await; // first tick fires immediately
 
@@ -277,8 +373,8 @@ async fn run_once(
                     WsMsg::Close(c) => {
                         let (code, reason) = c.map(|c| (u16::from(c.code), c.reason.to_string())).unwrap_or((0, String::new()));
                         return Ok(match code {
-                            3000 => Stop::Final("another Zalo web session opened (duplicate connection)".into()),
-                            3003 => Stop::Final("kicked by Zalo (3003)".into()),
+                            3000 => Stop::Terminal("another Zalo web session opened (duplicate connection)".into()),
+                            3003 => Stop::Terminal("kicked by Zalo (3003)".into()),
                             _ => Stop::Closed(Error::WebSocket(format!("closed {code} {reason}"))),
                         });
                     }
@@ -292,20 +388,21 @@ async fn run_once(
                         }
                     }
                     (1, cmd::DUPLICATE, 0) => {
-                        return Ok(Stop::Final("another Zalo web session opened (duplicate connection)".into()));
+                        return Ok(Stop::Terminal("another Zalo web session opened (duplicate connection)".into()));
                     }
                     (_, c @ (cmd::USER_MSGS | cmd::GROUP_MSGS), 0) => {
                         let thread_type = ThreadType::from_group(c == cmd::GROUP_MSGS);
                         let data = decode_event_data(&f.body, cipher_key.as_deref())?;
                         let list = &data["data"][if thread_type.is_group() { "groupMsgs" } else { "msgs" }];
-                        send_messages(ev, list, thread_type, uid, false).await;
+                        send_messages(ev, list, thread_type, uid, false, None).await;
                     }
                     (_, c @ (cmd::OLD_USER_MSGS | cmd::OLD_GROUP_MSGS), 1) => {
                         let thread_type = ThreadType::from_group(c == cmd::OLD_GROUP_MSGS);
                         let data = decode_event_data(&f.body, cipher_key.as_deref())?;
                         let list = &data["data"][if thread_type.is_group() { "groupMsgs" } else { "msgs" }];
                         // history holds the recall frames too: they take their message back, they are no message
-                        send_messages(ev, list, thread_type, uid, true).await;
+                        let request_id = pending_history.remove(&thread_type).flatten();
+                        send_messages(ev, list, thread_type, uid, true, request_id).await;
                     }
                     (_, c @ (cmd::USER_SEEN | cmd::GROUP_SEEN), 0) => {
                         // best effort: a bad receipt frame must not drop the connection
@@ -348,7 +445,12 @@ async fn run_once(
             c = cmds.recv() => {
                 match c {
                     None => return Ok(Stop::Final("stopped".into())),
-                    Some(Cmd::RequestOld { thread_type, last_id }) => {
+                    Some(Cmd::ResetConnection) => return Ok(Stop::Closed(Error::WebSocket("history response timed out; resetting correlation".into()))),
+                    Some(Cmd::RequestOld { thread_type, last_id, request_id }) => {
+                        if pending_history.contains_key(&thread_type) && request_id.is_some() {
+                            return Ok(Stop::Closed(Error::WebSocket("overlapping tracked history requests".into())));
+                        }
+                        pending_history.insert(thread_type, request_id);
                         req_id += 1;
                         let body = json!({"first": true, "lastId": last_id.map(Value::String).unwrap_or(Value::Null), "preIds": [], "req_id": format!("req_{req_id}")});
                         let c = if thread_type.is_group() { cmd::OLD_GROUP_MSGS } else { cmd::OLD_USER_MSGS };
@@ -364,6 +466,136 @@ async fn run_once(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn terminal_server_close_keeps_legacy_stop_and_never_reconnects() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            websocket
+                .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::from(
+                        3000,
+                    ),
+                    reason: "fixture duplicate session".into(),
+                }))
+                .await
+                .unwrap();
+        });
+        let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
+        let session = Session {
+            uid: "me".into(),
+            secret_key: String::new(),
+            ws_urls: vec![format!("ws://{address}")],
+            service_map: Value::Null,
+            settings: Value::Null,
+        };
+        let (mut listener, _commands) = spawn(
+            &http,
+            &session,
+            crate::DEFAULT_USER_AGENT,
+            ListenOptions::default(),
+            Arc::new(FileWaiters::default()),
+        )
+        .unwrap();
+        assert!(matches!(listener.recv().await, Some(Event::Connected)));
+        assert!(matches!(
+            listener.recv().await,
+            Some(Event::TerminalStopped { .. })
+        ));
+        assert!(matches!(listener.recv().await, Some(Event::Stopped { .. })));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), listener.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tracked_history_retains_local_token_and_reset_ends_old_transport() {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let (request_seen, seen) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = websocket.next().await.unwrap().unwrap();
+            assert!(matches!(request, WsMsg::Binary(_)));
+            let payload = json!({"data": {"msgs": [{"uidFrom":"42", "idTo":"me", "msgId":"one", "msgType":"webchat", "content":"history", "ts":1}]}});
+            websocket
+                .send(WsMsg::Binary(
+                    encode_frame(
+                        1,
+                        cmd::OLD_USER_MSGS,
+                        1,
+                        &json!({"encrypt":0, "data":payload.to_string()}),
+                    )
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let second = websocket.next().await.unwrap().unwrap();
+            assert!(matches!(second, WsMsg::Binary(_)));
+            request_seen.send(()).unwrap();
+            // The reset drops this transport while the second reply is pending.
+            let closed = websocket.next().await;
+            assert!(closed.is_none() || matches!(closed, Some(Err(_)) | Some(Ok(WsMsg::Close(_)))));
+        });
+        let (events, mut rx) = mpsc::channel(16);
+        let (commands, mut cmd_rx) = mpsc::channel(16);
+        let transport = tokio::spawn(async move {
+            run_once(
+                &format!("ws://{address}"),
+                "",
+                crate::DEFAULT_USER_AGENT,
+                "me",
+                20_000,
+                &events,
+                &mut cmd_rx,
+                &FileWaiters::default(),
+            )
+            .await
+        });
+        assert!(matches!(rx.recv().await, Some(Event::Connected)));
+        commands
+            .send(Cmd::RequestOld {
+                thread_type: ThreadType::User,
+                last_id: None,
+                request_id: Some(42),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(Event::HistoryPage { request_id: 42, messages, .. }) if messages.len() == 1)
+        );
+        commands
+            .send(Cmd::RequestOld {
+                thread_type: ThreadType::User,
+                last_id: Some("one".into()),
+                request_id: Some(99),
+            })
+            .await
+            .unwrap();
+        seen.await.unwrap();
+        commands.send(Cmd::ResetConnection).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), transport)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Stop::Closed(_)
+        ));
+        assert!(
+            rx.recv().await.is_none(),
+            "a late page cannot survive the reset"
+        );
+        server.await.unwrap();
+    }
+
     #[test]
     fn the_default_policy_backs_off_from_2s_to_60s_forever() {
         let p = ReconnectPolicy::default();
@@ -376,32 +608,60 @@ mod tests {
     #[test]
     fn never_allows_no_retry_and_a_cap_counts_attempts() {
         assert_eq!(ReconnectPolicy::never().max_attempts, Some(0));
-        let p = ReconnectPolicy { max_attempts: Some(2), initial_delay: Duration::from_millis(10), max_delay: Duration::from_millis(15) };
-        assert_eq!((p.delay(1), p.delay(2), p.delay(3)), (Duration::from_millis(10), Duration::from_millis(15), Duration::from_millis(15)));
+        let p = ReconnectPolicy {
+            max_attempts: Some(2),
+            initial_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(15),
+        };
+        assert_eq!(
+            (p.delay(1), p.delay(2), p.delay(3)),
+            (
+                Duration::from_millis(10),
+                Duration::from_millis(15),
+                Duration::from_millis(15)
+            )
+        );
     }
 
     #[test]
     fn the_websocket_url_carries_the_web_client_version_and_type() {
         let u = ws_url("wss://ws1-msg.chat.zalo.me/?foo=1").unwrap();
-        assert!(u.contains("foo=1") && u.contains("zpw_ver=685") && u.contains("zpw_type=30") && u.contains("&t="), "{u}");
+        assert!(
+            u.contains("foo=1")
+                && u.contains("zpw_ver=685")
+                && u.contains("zpw_type=30")
+                && u.contains("&t="),
+            "{u}"
+        );
     }
 
     #[tokio::test]
     async fn a_601_control_frame_with_file_done_wakes_the_upload_that_waits_for_it() {
         // the frame as the socket delivers it: version 1, cmd 601 LE, sub 0, then the JSON envelope
         let controls = json!({"data": {"controls": [{"content": {"act_type": "file_done", "fileId": 4000000000000000002i64, "data": {"url": "https://f.example.test/f/abc"}}}]}, "error_code": 0});
-        let bytes = encode_frame(1, cmd::CONTROLS, 0, &json!({"encrypt": 0, "data": controls.to_string()}));
+        let bytes = encode_frame(
+            1,
+            cmd::CONTROLS,
+            0,
+            &json!({"encrypt": 0, "data": controls.to_string()}),
+        );
         assert_eq!(&bytes[..4], &[1, 0x59, 0x02, 0]);
         let f = parse_frame(&bytes).unwrap().unwrap();
         assert_eq!((f.version, f.cmd, f.sub), (1, 601, 0));
         let waiters = Arc::new(FileWaiters::default());
         let w = waiters.clone();
-        let waiting = tokio::spawn(async move { w.wait("4000000000000000002", Duration::from_secs(5)).await });
+        let waiting =
+            tokio::spawn(
+                async move { w.wait("4000000000000000002", Duration::from_secs(5)).await },
+            );
         tokio::task::yield_now().await;
         for done in file_done_events(&decode_event_data(&f.body, None).unwrap()) {
             waiters.done(done);
         }
-        assert_eq!(waiting.await.unwrap().unwrap().url, "https://f.example.test/f/abc");
+        assert_eq!(
+            waiting.await.unwrap().unwrap().url,
+            "https://f.example.test/f/abc"
+        );
     }
 
     #[tokio::test]
@@ -412,12 +672,18 @@ mod tests {
             {"msgId": "2", "uidFrom": "42", "idTo": "0", "content": {"globalMsgId": "1", "cliMsgId": "5", "deleteMsg": 3}},
             {"foo": 1}
         ]);
-        send_messages(&tx, &list, ThreadType::User, "9", false).await;
+        send_messages(&tx, &list, ThreadType::User, "9", false, None).await;
         assert!(matches!(rx.recv().await, Some(Event::Message(m)) if m.msg_id == "1"));
         assert!(matches!(rx.recv().await, Some(Event::Undo(_))));
-        send_messages(&tx, &list, ThreadType::Group, "9", true).await;
+        send_messages(&tx, &list, ThreadType::Group, "9", true, None).await;
         assert!(matches!(rx.recv().await, Some(Event::Undo(_))));
-        let Some(Event::History { thread_type, messages }) = rx.recv().await else { panic!() };
+        let Some(Event::History {
+            thread_type,
+            messages,
+        }) = rx.recv().await
+        else {
+            panic!()
+        };
         assert_eq!((thread_type, messages.len()), (ThreadType::Group, 1));
         drop(tx);
         assert!(rx.recv().await.is_none());

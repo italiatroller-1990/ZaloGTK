@@ -32,7 +32,10 @@ Zalo's official desktop client is built on Electron, which is heavy on resources
 
 ## Status
 
-Early development. Working today:
+0.1.0 is released; this checkout targets **0.1.1**. See
+[CHANGELOG.md](CHANGELOG.md) for the changes in development.
+
+Working today:
 
 - QR-code login shown in-app, and persistent sessions in the OS keyring
   (Secret Service on Linux, Windows Credential Manager, Apple Keychain), with
@@ -45,7 +48,8 @@ Early development. Working today:
 - Older messages load automatically when you scroll to the top of a chat, without
   losing your scroll position
 - Local SQLite message cache: conversations and messages persist between runs and
-  reappear instantly on startup; the server stays the source of truth
+  reappear instantly on startup, with separate caches for each account; the
+  server stays the source of truth
 - Realtime messages over the zca-rs websocket listener with bounded exponential
   reconnection (2 s … 60 s, 8 tries per connection, cooldown restart), deduplicated
   against history pages and the cache
@@ -59,7 +63,21 @@ Early development. Working today:
   list with an optional name and avatar
 - Delivery/read receipts on sent messages, message reactions (right-click picker),
   saved with the cache
-- Attachment downloads for videos, voice messages and files to `~/Downloads`
+- Message actions: reply/quote, recall, copy, forward to another conversation
+  (searchable picker), and bold-rendered incoming `@mentions` with a highlight
+  on messages that mention you
+- Attachment downloads to `~/Downloads` and in-app playback of voice messages
+  and videos in a GStreamer player window
+- Desktop notifications with click-to-open; closing the window keeps the app in
+  the background. Per-conversation **pin** and **mute** (right-click a sidebar
+  row), persisted locally
+- In-conversation message search (`Ctrl+Shift+F`), emoji picker, in-app group
+  member info, and Log out from the menu
+- Indexed search across all saved history, including unloaded messages, with
+  click-to-jump results; bounded conversation windows and Older / Newer / Latest
+  controls keep long sessions responsive
+- Sticker search with loading/error/empty states and Retry; recent stickers
+  are saved separately for each account, and animated stickers play in chats
 - Loading / empty / failure states, incremental row reuse, sending text messages
 - Clipboard images: focus the composer and press `Ctrl+V` to attach an image
   copied in any app (Firefox, Chromium, GNOME Screenshot, an image editor…);
@@ -77,17 +95,21 @@ Early development. Working today:
   About / Preferences / Keyboard Shortcuts dialogs
 - GNOME desktop integration: application ID `io.github.zalogtk`, desktop entry,
   AppStream metainfo and icons (see `data/`)
-- Keyboard shortcuts: `Ctrl+F` search conversations, `Ctrl+V` paste image or
+- Keyboard shortcuts: `Ctrl+F` search conversations, `Ctrl+Shift+F` search in
+  conversation, `Ctrl+V` paste image or
   text, `Ctrl+W` close window, `Ctrl+,` preferences, `Ctrl+?` shortcuts,
   `Ctrl+Q` quit
+- Flatpak manifest (`flatpak/io.github.zalogtk.json`) and a GitHub Actions CI
+  workflow (format / clippy / tests) — see the notes in `flatpak/`
 
 See [docs/FEATURES.md](docs/FEATURES.md) for details and current limitations.
 
 ## Building and installing
 
-Requires Rust (stable) and the GTK4 / libadwaita development packages
+Requires Rust (stable), GTK4 **4.14+**, libadwaita **1.8+**, and their development packages
 (`libgtk-4-dev`, `libadwaita-1-dev`, plus `libsqlite3-dev` and a Secret
-Service daemon for session storage).
+Service daemon for session storage). SQLite must support FTS5. For distributions
+with older GTK libraries, see [the Flatpak build instructions](flatpak/README.md).
 
 ```sh
 cargo build --release

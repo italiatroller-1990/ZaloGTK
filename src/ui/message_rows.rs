@@ -33,8 +33,8 @@ pub(crate) struct RowCtx<'a> {
     pub(crate) thread_id: &'a str,
     pub(crate) thread_type: ThreadType,
     pub(crate) client: Option<Client>,
-    pub(crate) rt: tokio::runtime::Handle,
-    pub(crate) tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+    pub(crate) rt: crate::session_scope::Runtime,
+    pub(crate) tx: crate::session_scope::Sender,
     pub(crate) avatars: std::rc::Rc<std::cell::RefCell<super::avatars::AvatarStore>>,
 }
 
@@ -55,12 +55,41 @@ pub(crate) fn message_row(
 ) -> (Widget, Vec<(ImageSlot, String)>, Vec<SaveTarget>) {
     let mut images: Vec<(ImageSlot, String)> = Vec::new();
     let mut saves: Vec<SaveTarget> = Vec::new();
+    let mut bubble_class_mentioned = false;
 
     let content = gtk4::Box::new(Orientation::Vertical, 4);
+    if let Some(quote) = &m.quote {
+        let quoted = gtk4::Box::new(Orientation::Vertical, 2);
+        quoted.add_css_class("quote");
+        let sender = quote
+            .from_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("Quoted message");
+        let header = message_label(sender);
+        header.add_css_class("caption");
+        quoted.append(&header);
+        quoted.append(&message_label(
+            quote.text.as_deref().unwrap_or("[Attachment]"),
+        ));
+        content.append(&quoted);
+    }
     match &m.content {
-        zca_rust::Content::Text(text) => content.append(&message_label(text)),
+        zca_rust::Content::Text(text) => {
+            if m.mentions.is_empty() {
+                content.append(&message_label(text));
+            } else {
+                // Incoming mentions arrive as UTF-16 spans: render them bold.
+                let label = message_label(text);
+                label.set_markup(&mention_markup(text, &m.mentions));
+                content.append(&label);
+                if m.mentions_me {
+                    bubble_class_mentioned = true;
+                }
+            }
+        }
         zca_rust::Content::Sticker(s) => {
-            if let Some(url) = s.url.clone() {
+            if let Some(url) = crate::stickers::message_url(s) {
                 let slot = add_image_slot(
                     &content,
                     &m.msg_id,
@@ -113,6 +142,21 @@ pub(crate) fn message_row(
                             max_h: MAX_IMAGE_H,
                         },
                     );
+                    let button = Button::from_icon_name("document-save-symbolic");
+                    button.add_css_class("flat");
+                    button.add_css_class("circular");
+                    button.set_halign(Align::End);
+                    button.set_valign(Align::Start);
+                    button.set_margin_top(6);
+                    button.set_margin_end(6);
+                    button.set_tooltip_text(Some("Save image"));
+                    slot.overlay.add_overlay(&button);
+                    saves.push(SaveTarget {
+                        msg_id: m.msg_id.clone(),
+                        url: url.clone(),
+                        filename: image_filename(a.card.title.as_deref(), &url),
+                        button,
+                    });
                     images.push((slot, url));
                 } else {
                     content.append(&message_label("[Photo]"));
@@ -127,6 +171,9 @@ pub(crate) fn message_row(
                     &name,
                     a.card.href.clone(),
                 ) {
+                    if let Some(url) = a.card.href.clone() {
+                        add_play_button(&card, ctx, &m.msg_id, &url, true);
+                    }
                     content.append(&card);
                     saves.push(save);
                 } else {
@@ -142,6 +189,9 @@ pub(crate) fn message_row(
                     &name,
                     a.card.href.clone(),
                 ) {
+                    if let Some(url) = a.card.href.clone() {
+                        add_play_button(&card, ctx, &m.msg_id, &url, false);
+                    }
                     content.append(&card);
                     saves.push(save);
                 } else {
@@ -184,6 +234,38 @@ pub(crate) fn message_row(
             if let Some(desc) = card.description.as_deref().filter(|d| !d.is_empty()) {
                 content.append(&message_label(desc));
             }
+            if let Some(url) = card.href.as_deref().filter(|url| !url.is_empty()) {
+                content.append(&message_label(url));
+                let open = Button::with_label("Open link");
+                open.set_halign(Align::Start);
+                let valid = link_destination(url);
+                open.set_sensitive(valid.is_some());
+                if let Some(url) = valid {
+                    let tx = ctx.tx.clone();
+                    open.connect_clicked(move |button| {
+                        let parent = button
+                            .root()
+                            .and_then(|root| root.downcast::<gtk4::Window>().ok());
+                        let tx = tx.clone();
+                        gtk4::UriLauncher::new(&url).launch(
+                            parent.as_ref(),
+                            gtk4::gio::Cancellable::NONE,
+                            move |result| {
+                                if let Err(error) = result {
+                                    let _ = tx.unbounded_send(UiEvent::Notice {
+                                        text: format!("Could not open link: {error}"),
+                                    });
+                                }
+                            },
+                        );
+                    });
+                } else {
+                    open.set_tooltip_text(Some(
+                        "This link is not a valid HTTP or HTTPS destination",
+                    ));
+                }
+                content.append(&open);
+            }
         }
         zca_rust::Content::Call { duration_secs } => {
             let text = match duration_secs {
@@ -203,6 +285,10 @@ pub(crate) fn message_row(
     bubble.add_css_class("bubble");
     if m.is_self {
         bubble.add_css_class("own");
+    }
+    if bubble_class_mentioned {
+        // The current user was @-mentioned in this message.
+        bubble.add_css_class("mentioned");
     }
     bubble.append(&content);
 
@@ -400,6 +486,23 @@ fn reaction_picker(ctx: &RowCtx, m: &ZaloMessage, client: Client) -> gtk4::Popov
         actions.append(&copy_btn);
     }
 
+    // Forward action (the Zalo Web forward endpoint carries text only)
+    {
+        let forward_btn = Button::with_label("Forward… (Chuyển tiếp)");
+        forward_btn.add_css_class("flat");
+        forward_btn.set_halign(Align::Fill);
+        let tx_forward = ctx.tx.clone();
+        let m_forward = m.clone();
+        let pop_forward = pop.clone();
+        forward_btn.connect_clicked(move |_| {
+            let _ = tx_forward.unbounded_send(UiEvent::ForwardMessage(std::boxed::Box::new(
+                m_forward.clone(),
+            )));
+            pop_forward.popdown();
+        });
+        actions.append(&forward_btn);
+    }
+
     // Recall action (only for our own messages)
     if m.is_self {
         let recall_btn = Button::with_label("Recall (Thu hồi)");
@@ -457,7 +560,7 @@ async fn send_reaction(
     msg_id: &str,
     cli_msg_id: &str,
     icon: &ReactionIcon,
-    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+    tx: crate::session_scope::Sender,
 ) {
     if let Err(e) = client
         .add_reaction(tid, ttype, msg_id, cli_msg_id, icon)
@@ -520,6 +623,99 @@ fn attachment_card(
     ))
 }
 
+/// Keep a useful filename when the photo card has a title, adding the URL's
+/// image extension when needed so the saved file opens in image viewers.
+fn image_filename(title: Option<&str>, url: &str) -> String {
+    let name = title
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("photo");
+    if std::path::Path::new(name).extension().is_some() {
+        return name.to_string();
+    }
+
+    let extension = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|file| file.rsplit_once('.').map(|(_, ext)| ext))
+        .filter(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif"
+            )
+        })
+        .unwrap_or("jpg");
+    format!("{name}.{extension}")
+}
+
+/// Render message text as Pango markup with the @mentions bold. Mentions are
+/// UTF-16 (JavaScript) spans over the text; out-of-range or overlapping ones
+/// are simply not highlighted.
+fn mention_markup(text: &str, mentions: &[zca_rust::MessageMention]) -> String {
+    // Byte index and UTF-16 offset of every char, plus one past-the-end entry.
+    let mut byte_of_char = Vec::with_capacity(text.len() + 1);
+    let mut utf16_of_char = Vec::with_capacity(text.len() + 1);
+    let mut u16pos = 0usize;
+    for (i, c) in text.char_indices() {
+        byte_of_char.push(i);
+        utf16_of_char.push(u16pos);
+        u16pos += c.len_utf16();
+    }
+    byte_of_char.push(text.len());
+    utf16_of_char.push(u16pos);
+
+    let char_index_of_u16 =
+        |offset: usize| -> Option<usize> { utf16_of_char.iter().position(|&u| u == offset) };
+    let mut spans: Vec<(usize, usize)> = mentions
+        .iter()
+        .filter(|mm| mm.len > 0)
+        .filter_map(|mm| {
+            let start = char_index_of_u16(mm.pos)?;
+            let end = char_index_of_u16(mm.pos + mm.len)?;
+            Some((byte_of_char[start], byte_of_char[end]))
+        })
+        .filter(|(s, e)| e > s)
+        .collect();
+    spans.sort_unstable();
+    spans.dedup();
+
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut last = 0usize;
+    for (s, e) in spans {
+        if s < last || e > text.len() {
+            continue; // overlapping or out of range: keep it plain
+        }
+        out.push_str(&gtk4::glib::markup_escape_text(&text[last..s]));
+        out.push_str("<b>");
+        out.push_str(&gtk4::glib::markup_escape_text(&text[s..e]));
+        out.push_str("</b>");
+        last = e;
+    }
+    out.push_str(&gtk4::glib::markup_escape_text(&text[last..]));
+    out
+}
+
+/// An in-app playback button on a voice-message / video card: downloads to a
+/// temporary file (reused across plays) and opens a GStreamer player window.
+fn add_play_button(card: &gtk4::Box, ctx: &RowCtx, msg_id: &str, url: &str, is_video: bool) {
+    let play = Button::from_icon_name("media-playback-start-symbolic");
+    play.add_css_class("flat");
+    play.set_valign(Align::Center);
+    play.set_tooltip_text(Some("Play"));
+    let msg_id = msg_id.to_string();
+    let url = url.to_string();
+    let rt = ctx.rt.clone();
+    let tx = ctx.tx.clone();
+    play.connect_clicked(move |_| {
+        let msg_id = msg_id.clone();
+        let url = url.clone();
+        let tx = tx.clone();
+        rt.spawn(crate::tasks::play_attachment(url, msg_id, is_video, tx));
+    });
+    card.append(&play);
+}
+
 fn message_label(text: &str) -> Label {
     let label = Label::new(Some(text));
     label.set_wrap(true);
@@ -530,15 +726,316 @@ fn message_label(text: &str) -> Label {
     label
 }
 
-pub(crate) fn open_lightbox(texture: &gtk4::gdk::Texture) {
+fn link_destination(input: &str) -> Option<String> {
+    let url = reqwest::Url::parse(input).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.to_string())
+}
+
+fn apply_zoom(
+    frame: &gtk4::Fixed,
+    pic: &Picture,
+    percent: &Label,
+    width: i32,
+    height: i32,
+    scale: f64,
+) {
+    frame.set_size_request(
+        (f64::from(width) * scale).round().max(1.0) as i32,
+        (f64::from(height) * scale).round().max(1.0) as i32,
+    );
+    frame.set_child_transform(
+        pic,
+        Some(&gtk4::gsk::Transform::new().scale(scale as f32, scale as f32)),
+    );
+    percent.set_text(&format!("{:.0}%", scale * 100.0));
+}
+
+pub(crate) fn open_lightbox(
+    parent: &impl IsA<gtk4::Window>,
+    texture: &gtk4::gdk::Texture,
+) -> gtk4::Window {
     let win = gtk4::Window::builder()
         .title("Photo")
+        .transient_for(parent)
+        .destroy_with_parent(true)
         .default_width(700)
         .default_height(500)
         .build();
     let pic = Picture::for_paintable(texture);
-    pic.set_can_shrink(true);
-    let scroll = ScrolledWindow::builder().child(&pic).build();
-    win.set_child(Some(&scroll));
+    pic.set_can_shrink(false);
+    let frame = gtk4::Fixed::new();
+    frame.put(&pic, 0.0, 0.0);
+    frame.set_halign(Align::Center);
+    frame.set_valign(Align::Center);
+    let scroll = ScrolledWindow::builder().child(&frame).build();
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    let controls = gtk4::Box::new(Orientation::Horizontal, 6);
+    controls.set_halign(Align::Center);
+    controls.set_margin_top(6);
+    controls.set_margin_bottom(6);
+    let percent = Label::new(None);
+    let scale = std::rc::Rc::new(std::cell::Cell::new(1.0f64));
+    let (width, height) = (texture.width(), texture.height());
+    for (name, label, factor) in [
+        ("zoom-out", "−", 0.8),
+        ("zoom-in", "+", 1.25),
+        ("zoom-actual", "1:1", 0.0),
+        ("zoom-fit", "Fit", -1.0),
+    ] {
+        let button = Button::with_label(label);
+        button.set_widget_name(name);
+        button.set_tooltip_text(Some(match name {
+            "zoom-in" => "Zoom in",
+            "zoom-out" => "Zoom out",
+            "zoom-actual" => "Actual size",
+            _ => "Fit image to window",
+        }));
+        let (frame, pic, percent, scale, scroll) = (
+            frame.clone(),
+            pic.clone(),
+            percent.clone(),
+            scale.clone(),
+            scroll.clone(),
+        );
+        button.connect_clicked(move |_| {
+            let next = if factor < 0.0 {
+                (f64::from(scroll.width().max(1)) / f64::from(width))
+                    .min(f64::from(scroll.height().max(1)) / f64::from(height))
+                    .min(1.0)
+            } else if factor == 0.0 {
+                1.0
+            } else {
+                (scale.get() * factor).clamp(0.125, 8.0)
+            };
+            scale.set(next);
+            apply_zoom(&frame, &pic, &percent, width, height, next);
+        });
+        controls.append(&button);
+    }
+    controls.append(&percent);
+    let initial = (700.0 / f64::from(width))
+        .min(450.0 / f64::from(height))
+        .min(1.0);
+    scale.set(initial);
+    apply_zoom(&frame, &pic, &percent, width, height, initial);
+    let content = gtk4::Box::new(Orientation::Vertical, 0);
+    content.append(&controls);
+    content.append(&scroll);
+    win.set_child(Some(&content));
     win.present();
+    win
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mention_markup;
+
+    #[test]
+    fn link_destinations_allow_web_urls_and_reject_executable_schemes() {
+        assert_eq!(
+            super::link_destination("https://example.test/path").as_deref(),
+            Some("https://example.test/path")
+        );
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "https://user:password@example.test",
+            "garbage",
+        ] {
+            assert!(super::link_destination(url).is_none());
+        }
+    }
+
+    #[test]
+    fn incoming_quotes_and_link_destinations_render_with_an_open_action() {
+        use gtk4::prelude::*;
+        crate::ui::test_support::run_gtk_test(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (raw, _rx) = futures_channel::mpsc::unbounded();
+            let tx: crate::session_scope::Sender = raw.into();
+            let runtime = crate::session_scope::Runtime::new(rt.handle().clone(), tx.scope.clone());
+            let mut message = zca_rust::ZaloMessage::from_json(&serde_json::json!({"uidFrom":"friend", "idTo":"me", "msgId":"link", "msgType":"webchat", "content":"text"}), zca_rust::ThreadType::User, "me").unwrap();
+            message.quote = Some(zca_rust::Quote {
+                from_name: Some("<Bob>".into()),
+                text: Some("original message".into()),
+                owner_id: None,
+                msg_id: None,
+                cli_msg_id: None,
+            });
+            message.content = zca_rust::Content::Link(zca_rust::Card {
+                title: Some("Example".into()),
+                description: Some("Description".into()),
+                href: Some("https://example.test/destination".into()),
+                hd: None,
+                thumb: None,
+                params: serde_json::Value::Null,
+            });
+            let avatars = crate::ui::avatars::AvatarStore::new(runtime.clone());
+            let ctx = super::RowCtx {
+                thread_id: "friend",
+                thread_type: zca_rust::ThreadType::User,
+                client: None,
+                rt: runtime,
+                tx,
+                avatars,
+            };
+            let (row, _, _) = super::message_row(
+                &message,
+                super::RowDeco {
+                    receipt: crate::model::Receipt::Sent,
+                    reactions: vec![],
+                },
+                &ctx,
+            );
+            fn walk(widget: &gtk4::Widget, labels: &mut Vec<String>, open: &mut bool) {
+                if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+                    labels.push(label.text().to_string());
+                }
+                if let Some(button) = widget.downcast_ref::<gtk4::Button>() {
+                    if button.label().as_deref() == Some("Open link") {
+                        *open = button.is_sensitive();
+                    }
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    child = current.next_sibling();
+                    walk(&current, labels, open);
+                }
+            }
+            let mut labels = Vec::new();
+            let mut open = false;
+            walk(&row, &mut labels, &mut open);
+            assert!(labels.iter().any(|label| label == "<Bob>"));
+            assert!(labels.iter().any(|label| label == "original message"));
+            assert!(labels
+                .iter()
+                .any(|label| label == "https://example.test/destination"));
+            assert!(open);
+        });
+    }
+
+    #[test]
+    fn lightbox_zoom_controls_change_rendered_size() {
+        use gtk4::prelude::*;
+        crate::ui::test_support::run_gtk_test(|| {
+            let texture = crate::image_decode::texture(crate::image_decode::Pixels {
+                width: 400,
+                height: 200,
+                rgba: vec![255; 400 * 200 * 4],
+            });
+            let parent = gtk4::Window::new();
+            parent.present();
+            let window = super::open_lightbox(&parent, &texture);
+            let content = window.child().unwrap();
+            let controls = content.first_child().unwrap();
+            let scroll = controls
+                .next_sibling()
+                .unwrap()
+                .downcast::<gtk4::ScrolledWindow>()
+                .unwrap();
+            let child = scroll.child().unwrap();
+            let frame = child
+                .downcast_ref::<gtk4::Fixed>()
+                .cloned()
+                .or_else(|| {
+                    child
+                        .downcast_ref::<gtk4::Viewport>()
+                        .and_then(|viewport| viewport.child())
+                        .and_then(|child| child.downcast::<gtk4::Fixed>().ok())
+                })
+                .unwrap();
+            let pic = frame
+                .first_child()
+                .unwrap()
+                .downcast::<gtk4::Picture>()
+                .unwrap();
+            let mut buttons = std::collections::HashMap::new();
+            let mut child = controls.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                if let Ok(button) = current.downcast::<gtk4::Button>() {
+                    buttons.insert(button.widget_name().to_string(), button);
+                }
+            }
+            assert_eq!(frame.width_request(), 400);
+            buttons["zoom-in"].emit_clicked();
+            assert_eq!(frame.width_request(), 500);
+            buttons["zoom-out"].emit_clicked();
+            assert_eq!(frame.width_request(), 400);
+            buttons["zoom-actual"].emit_clicked();
+            assert_eq!(frame.width_request(), 400);
+            crate::ui::test_support::pump_until(|| scroll.width() > 1 && scroll.height() > 1);
+            buttons["zoom-fit"].emit_clicked();
+            let expected = (f64::from(scroll.width()) / 400.0)
+                .min(f64::from(scroll.height()) / 200.0)
+                .min(1.0);
+            assert_eq!(
+                frame.width_request(),
+                (400.0 * expected).round().max(1.0) as i32
+            );
+            assert_eq!(
+                frame.child_transform(&pic).unwrap().to_2d().0,
+                expected as f32
+            );
+            window.set_visible(false);
+            window.destroy();
+            parent.destroy();
+        });
+    }
+
+    #[test]
+    fn mention_markup_boldens_the_mentioned_spans_and_escapes_the_rest() {
+        assert_eq!(
+            mention_markup(
+                "@Bob hi",
+                &[zca_rust::MessageMention {
+                    uid: "2".into(),
+                    pos: 0,
+                    len: 4,
+                    is_all: false,
+                }]
+            ),
+            "<b>@Bob</b> hi"
+        );
+        // ASCII art must not become markup.
+        assert_eq!(mention_markup("1 < 2", &[]), "1 &lt; 2");
+    }
+
+    #[test]
+    fn mention_markup_handles_utf16_offsets_and_out_of_range_spans() {
+        // "😀" takes 2 UTF-16 code units but one char.
+        assert_eq!(
+            mention_markup(
+                "😀@Bob",
+                &[zca_rust::MessageMention {
+                    uid: "2".into(),
+                    pos: 2,
+                    len: 4,
+                    is_all: false,
+                }]
+            ),
+            "😀<b>@Bob</b>"
+        );
+        // Out-of-range mentions are left plain.
+        assert_eq!(
+            mention_markup(
+                "hi",
+                &[zca_rust::MessageMention {
+                    uid: "2".into(),
+                    pos: 0,
+                    len: 99,
+                    is_all: false,
+                }]
+            ),
+            "hi"
+        );
+    }
 }

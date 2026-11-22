@@ -1,5 +1,8 @@
 # Rust
 /target
+/.flatpak-builder
+/flatpak-build
+/cargo-vendor
 debug/
 
 # Zalo session: live cookies, never commit (zca-rs writes it 0600)

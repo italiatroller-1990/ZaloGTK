@@ -18,14 +18,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let creds = Client::login_qr(|event| match event {
-        QrEvent::Generated { png, expires_in, .. } => match qr::sample_png(&png) {
+        QrEvent::Generated {
+            png, expires_in, ..
+        } => match qr::sample_png(&png) {
             Ok(matrix) => {
                 println!("\n{}", qr::render(&matrix, 2));
-                println!("Scan with the Zalo app (valid for {}s)...", expires_in.as_secs());
+                println!(
+                    "Scan with the Zalo app (valid for {}s)...",
+                    expires_in.as_secs()
+                );
             }
             Err(e) => eprintln!("could not draw the QR ({e}); save the PNG and open it yourself"),
         },
-        QrEvent::Scanned { display_name } => println!("Scanned by {display_name}: confirm the login on your phone..."),
+        QrEvent::Scanned { display_name } => {
+            println!("Scanned by {display_name}: confirm the login on your phone...")
+        }
         QrEvent::Expired => println!("The QR expired, a new one follows..."),
         _ => {}
     })
@@ -36,6 +43,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // created with mode 0600; an existing, more open file is tightened too
     client.credentials()?.save_private(&path)?;
 
-    println!("Logged in as uid {}. Credentials saved to {path}", client.uid());
+    println!(
+        "Logged in as uid {}. Credentials saved to {path}",
+        client.uid()
+    );
     Ok(())
 }

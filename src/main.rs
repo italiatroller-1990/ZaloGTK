@@ -1,22 +1,29 @@
 //! ZaloGTK — an unofficial GTK4/libadwaita client for Zalo, built on zca-rs.
 
+mod account_cache;
 mod avatars;
 #[cfg(test)]
 mod compose;
+mod composer_state;
 mod contacts;
 mod db;
 mod event;
 #[cfg(test)]
 mod groups;
 mod history;
+mod image_decode;
+mod media_http;
 mod model;
+mod notify;
 mod pending;
+mod playback;
+mod search;
+mod session_scope;
 mod sessions;
-#[cfg(test)]
 mod stickers;
 mod store;
-mod sync;
 mod tasks;
+mod texture_cache;
 mod ui;
 
 use std::cell::RefCell;
@@ -62,20 +69,19 @@ fn main() -> glib::ExitCode {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let state = Rc::new(RefCell::new(ui::AppState::new(
             app.clone().upcast(),
-            tx.clone(),
+            session_scope::Sender::new(tx.clone(), 0),
             runtime_handle.clone(),
             None,
             shutdown_tx,
         )));
-        ui::AppState::install_sync_action(&state);
         // The login window shows up right away and the tokio task fills it
         // in as login events arrive (keyring lookup, QR, signing in). A
         // window must exist before the first event, or the run loop quits
         // early when activate returns.
         state.borrow_mut().open_login("Starting…");
 
-        let tx_login = tx;
-        let handle = runtime_handle.clone();
+        let tx_login = state.borrow().event_sender();
+        let handle = state.borrow().task_runtime();
         handle.spawn(async move {
             tasks::initialize_cache(tx_login.clone()).await;
             tasks::login(tx_login, shutdown_rx).await;
@@ -90,9 +96,45 @@ fn main() -> glib::ExitCode {
         });
 
         // Stop the listener and its reconnect loop on shutdown.
-        app.connect_shutdown(move |_| {
-            state.borrow().shutdown();
+        app.connect_shutdown({
+            let state = state.clone();
+            move |_| {
+                state.borrow().shutdown();
+            }
         });
+
+        // Clicking a message notification reopens its conversation (the
+        // notification carries the thread id as the action target).
+        let open_thread = gio::SimpleAction::new(
+            "open-thread",
+            Some(glib::VariantTy::new("(tss)").expect("notification target type")),
+        );
+        {
+            let state = state.clone();
+            open_thread.connect_activate(move |_, param| {
+                let Some(tid) = param.and_then(|v| state.borrow().notification_thread(v)) else {
+                    return;
+                };
+                let window = {
+                    let mut st = state.borrow_mut();
+                    st.select_thread(&tid);
+                    st.main_window()
+                };
+                if let Some(window) = window {
+                    window.present();
+                }
+            });
+        }
+        app.add_action(&open_thread);
+
+        // Log out from the primary menu: forget the stored session and show
+        // the login window again.
+        let logout = gio::SimpleAction::new("logout", None);
+        {
+            let state_logout = state.clone();
+            logout.connect_activate(move |_, _| ui::AppState::logout(&state_logout));
+        }
+        app.add_action(&logout);
     });
 
     app.run()

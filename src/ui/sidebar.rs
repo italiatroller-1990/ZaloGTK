@@ -19,6 +19,9 @@ pub struct Conversation {
     pub preview: String,
     pub is_self: bool,
     pub unread: usize,
+    /// Local-only: muted (no notifications) and pinned (top of the list).
+    pub muted: bool,
+    pub pinned: bool,
 }
 
 /// Avatar size for sidebar entries
@@ -33,6 +36,7 @@ impl Sidebar {
         groups: &HashMap<String, String>,
         threads: &HashMap<String, Thread>,
         cached_meta: &HashMap<String, (ThreadType, i64, i64)>,
+        flags: &HashMap<String, (bool, bool)>,
         search: &str,
     ) -> Vec<Conversation> {
         let mut convs: Vec<Conversation> = threads
@@ -43,17 +47,19 @@ impl Sidebar {
                     groups,
                     tid,
                     t.thread_type,
-                    t.messages.last().map(|m| m.d_name.as_str()).unwrap_or(""),
+                    t.summary.as_ref().map(|m| m.name.as_str()).unwrap_or(""),
                 );
-                let last = t.messages.last();
-                let last_ts = last.map(|m| m.ts).unwrap_or(0);
-                let preview = last
-                    .map(|m| crate::ui::preview_text(&m.content, m.is_self))
+                let last_ts = t.summary.as_ref().map(|m| m.ts).unwrap_or(0);
+                let preview = t
+                    .summary
+                    .as_ref()
+                    .map(|m| m.preview.clone())
                     .unwrap_or_default();
-                let is_self = last.map(|m| m.is_self).unwrap_or(false);
+                let is_self = t.summary.as_ref().map(|m| m.is_self).unwrap_or(false);
                 let unread = t.unread_count();
                 // Override with cached metadata if present and newer.
                 let meta_last_ts = cached_meta.get(tid).map(|(_, ts, _)| *ts).unwrap_or(0);
+                let (muted, pinned) = flags.get(tid).copied().unwrap_or((false, false));
                 Conversation {
                     thread_id: tid.clone(),
                     thread_type: t.thread_type,
@@ -62,6 +68,8 @@ impl Sidebar {
                     preview,
                     is_self,
                     unread,
+                    muted,
+                    pinned,
                 }
             })
             .collect();
@@ -73,6 +81,7 @@ impl Sidebar {
                 continue;
             }
             let name = name_of(friends, groups, tid, *tt, "");
+            let (muted, pinned) = flags.get(tid).copied().unwrap_or((false, false));
             convs.push(Conversation {
                 thread_id: tid.clone(),
                 thread_type: *tt,
@@ -81,6 +90,8 @@ impl Sidebar {
                 preview: String::new(),
                 is_self: false,
                 unread: 0, // We do not know until messages restore.
+                muted,
+                pinned,
             });
         }
 
@@ -95,6 +106,8 @@ impl Sidebar {
                     preview: String::new(),
                     is_self: false,
                     unread: 0,
+                    muted: false,
+                    pinned: false,
                 });
             }
         }
@@ -108,14 +121,18 @@ impl Sidebar {
                     preview: String::new(),
                     is_self: false,
                     unread: 0,
+                    muted: false,
+                    pinned: false,
                 });
             }
         }
 
-        // Sort all conversations uniformly: newest activity first, then by name.
+        // Sort all conversations uniformly: pinned first, then newest activity,
+        // then by name.
         convs.sort_by(|a, b| {
-            b.last_ts
-                .cmp(&a.last_ts)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.last_ts.cmp(&a.last_ts))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
@@ -184,10 +201,24 @@ pub fn conv_row_content(
     time.add_css_class("caption");
     time.add_css_class("dim-label");
 
-    // Header: name + (unread badge or timestamp)
+    // Header: name + (unread badge or timestamp), plus pin/mute markers.
     let head = Box::new(Orientation::Horizontal, 6);
     head.set_hexpand(true);
     head.append(&name);
+    if conv.pinned {
+        let pin = gtk4::Image::from_icon_name("view-pin-symbolic");
+        pin.set_pixel_size(12);
+        pin.set_valign(Align::Center);
+        pin.set_tooltip_text(Some("Pinned"));
+        head.append(&pin);
+    }
+    if conv.muted {
+        let muted = gtk4::Image::from_icon_name("audio-volume-muted-symbolic");
+        muted.set_pixel_size(12);
+        muted.set_valign(Align::Center);
+        muted.set_tooltip_text(Some("Muted"));
+        head.append(&muted);
+    }
     if conv.unread > 0 {
         let pill = Label::new(Some(&conv.unread.to_string()));
         pill.set_valign(Align::Center);
@@ -239,10 +270,32 @@ mod tests {
     }
 
     #[test]
+    fn pinned_conversations_sort_first() {
+        let threads = HashMap::from([
+            ("u1".into(), thread("u1", 200)),
+            ("u2".into(), thread("u2", 100)),
+        ]);
+        let cached = HashMap::new();
+        // u2 is older but pinned: it comes before the newer u1.
+        let flags = HashMap::from([("u2".into(), (false, true))]);
+        let convs = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, &flags, "");
+        let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
+        assert_eq!(ids, vec!["u2", "u1"]);
+        assert!(convs[0].pinned);
+    }
+
+    #[test]
     fn friends_without_threads_are_always_selectable() {
         let threads = HashMap::from([("u1".into(), thread("u1", 100))]);
         let cached = HashMap::new();
-        let convs = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
+        let convs = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u1", "u2"]); // u2 has no thread but stays selectable
     }
@@ -252,8 +305,22 @@ mod tests {
         // Rebuilding with the same friends and threads keeps every contact.
         let threads = HashMap::from([("u1".into(), thread("u1", 100))]);
         let cached = HashMap::new();
-        let first = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
-        let second = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
+        let first = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
+        let second = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
         assert_eq!(
             first
                 .iter()
@@ -275,6 +342,7 @@ mod tests {
             &HashMap::new(),
             &threads,
             &cached,
+            &HashMap::new(),
             "zzz-no-match",
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
@@ -291,7 +359,14 @@ mod tests {
         let threads = HashMap::from([("u1".into(), thread("u1", 100))]);
         let mut cached = HashMap::new();
         cached.insert("u1".into(), (ThreadType::User, 100, 0));
-        let convs = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
+        let convs = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u1", "u2"]);
     }
@@ -301,7 +376,14 @@ mod tests {
         let threads = HashMap::new();
         let mut cached = HashMap::new();
         cached.insert("u2".into(), (ThreadType::User, 50, 0));
-        let convs = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
+        let convs = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u2", "u1"]); // u2 from cache, u1 pending friend
     }
@@ -313,7 +395,14 @@ mod tests {
         let mut threads = HashMap::new();
         threads.insert("u2".into(), Thread::new(ThreadType::User));
         let cached = HashMap::new();
-        let first = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "");
+        let first = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
         let ids: Vec<_> = first.iter().map(|c| c.thread_id.as_str()).collect();
         // Both friends have no activity, so sort by name even with an empty thread.
         assert_eq!(ids, vec!["u1", "u2"]);
@@ -326,7 +415,14 @@ mod tests {
         groups_map.insert("g1".into(), "Test Group".into());
         let threads = HashMap::new();
         let cached = HashMap::new();
-        let convs = Sidebar::build(&friends_map, &groups_map, &threads, &cached, "");
+        let convs = Sidebar::build(
+            &friends_map,
+            &groups_map,
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "",
+        );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["g1"]);
     }
@@ -336,7 +432,14 @@ mod tests {
         // Even with search, all contacts should still be in the model (filtered by name)
         let threads = HashMap::from([("u1".into(), thread("u1", 100))]);
         let cached = HashMap::new();
-        let convs = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, "alice");
+        let convs = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &HashMap::new(),
+            "alice",
+        );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         // Only Alice should match
         assert_eq!(ids, vec!["u1"]);

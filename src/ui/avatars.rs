@@ -19,22 +19,35 @@ pub struct AvatarStore {
     failed: HashMap<String, Instant>,
     widgets: Vec<(String, glib::WeakRef<adw::Avatar>)>,
     cache: AvatarCache,
-    rt: tokio::runtime::Handle,
+    rt: crate::session_scope::Runtime,
     online: bool,
+    generation: u64,
 }
 
 impl AvatarStore {
-    pub fn new(rt: tokio::runtime::Handle) -> Rc<RefCell<Self>> {
+    pub fn new(rt: impl Into<crate::session_scope::Runtime>) -> Rc<RefCell<Self>> {
+        let rt = rt.into();
         Rc::new(RefCell::new(Self {
             urls: HashMap::new(),
             textures: HashMap::new(),
             loading: HashSet::new(),
             failed: HashMap::new(),
             widgets: Vec::new(),
-            cache: AvatarCache::new(crate::store::data_dir().join("avatars")),
+            cache: AvatarCache::new(crate::store::data_dir().join("avatars"))
+                .with_scope(rt.scope()),
             rt,
             online: true,
+            generation: 0,
         }))
+    }
+
+    pub fn set_runtime(me: &Rc<RefCell<Self>>, rt: crate::session_scope::Runtime) {
+        let mut store = me.borrow_mut();
+        store.generation += 1;
+        store.loading.clear();
+        store.failed.clear();
+        store.cache = store.cache.clone().with_scope(rt.scope());
+        store.rt = rt;
     }
 
     pub fn set_online(me: &Rc<RefCell<Self>>, online: bool) {
@@ -114,9 +127,14 @@ impl AvatarStore {
         };
         for url in requests {
             let (sender, receiver) = futures_channel::oneshot::channel();
-            let (rt, cache, online) = {
+            let (rt, cache, online, generation) = {
                 let store = me.borrow();
-                (store.rt.clone(), store.cache.clone(), store.online)
+                (
+                    store.rt.clone(),
+                    store.cache.clone(),
+                    store.online,
+                    store.generation,
+                )
             };
             let fetch_url = url.clone();
             rt.spawn(async move {
@@ -128,10 +146,14 @@ impl AvatarStore {
                 let _ = sender.send(result);
             });
             let weak = Rc::downgrade(me);
+            let scope = me.borrow().rt.scope();
             glib::MainContext::default().spawn_local(async move {
                 let result = receiver.await;
                 let Some(me) = weak.upgrade() else { return };
                 let mut store = me.borrow_mut();
+                if generation != store.generation || scope.is_cancelled() {
+                    return;
+                }
                 store.loading.remove(&url);
                 let texture = match result {
                     Ok(Ok(pixels)) => {

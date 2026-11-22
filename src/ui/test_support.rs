@@ -22,6 +22,11 @@ where
                 {
                     test();
                 } else {
+                    assert_ne!(
+                        std::env::var("ZALOGTK_REQUIRE_GUI_TESTS").as_deref(),
+                        Ok("1"),
+                        "GUI tests were required but no display is available"
+                    );
                     eprintln!("skipping GTK test: no display available");
                 }
             });

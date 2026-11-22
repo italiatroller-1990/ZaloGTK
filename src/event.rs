@@ -3,6 +3,19 @@
 use zca_rust::{Client, ThreadType, ZaloMessage};
 
 pub enum UiEvent {
+    Conversation {
+        thread_id: String,
+        event: Box<UiEvent>,
+    },
+    /// Every production event is stamped by the sender that owns its session.
+    Session {
+        generation: u64,
+        event: Box<UiEvent>,
+    },
+    RetryLogin,
+    LogoutFailed {
+        reason: String,
+    },
     // QR login progress
     QrGenerated {
         png: Vec<u8>,
@@ -16,6 +29,13 @@ pub enum UiEvent {
     },
 
     // Session lifecycle
+    /// Authentication installs a fresh scope before any account work starts.
+    ActivateSession {
+        uid: String,
+        sender: crate::session_scope::Sender,
+        shutdown: tokio::sync::watch::Sender<bool>,
+        activated: tokio::sync::oneshot::Sender<Vec<crate::session_scope::Scope>>,
+    },
     /// Login finished (QR or saved cookies) and the session is usable.
     Ready {
         client: Client,
@@ -38,12 +58,7 @@ pub enum UiEvent {
         groups: Vec<(String, String)>,
         avatars: Vec<(String, Option<String>)>,
     },
-    CachedContacts(crate::contacts::Snapshot),
-    CacheOpened(crate::db::Db),
-    CacheSyncState {
-        states: Vec<crate::db::SyncState>,
-        recalls: Vec<crate::db::Recall>,
-    },
+    CacheRestored(Box<crate::account_cache::AccountCache>),
     OpenOffline,
 
     // New conversations
@@ -88,19 +103,22 @@ pub enum UiEvent {
 
     // History + realtime
     History {
+        request_id: u64,
         thread_type: ThreadType,
         messages: Vec<ZaloMessage>,
     },
     HistoryFailed {
+        request_id: u64,
         thread_type: ThreadType,
     },
     HistoryStored {
-        generation: u64,
+        request_id: u64,
         thread_type: ThreadType,
         messages: Vec<ZaloMessage>,
+        checkpoint: Option<crate::db::HistoryState>,
+        cache_error: Option<String>,
     },
     HistoryTimeout {
-        generation: u64,
         request_id: u64,
         thread_type: ThreadType,
     },
@@ -129,7 +147,8 @@ pub enum UiEvent {
     },
 
     // Connection state / misc
-    SyncMessages,
+    RetryRecovery,
+    ViewChanged,
     Connected,
     Disconnected {
         reason: String,
@@ -139,6 +158,7 @@ pub enum UiEvent {
     },
     ListenerStopped {
         reason: String,
+        terminal: bool,
     },
     Notice {
         text: String,
@@ -147,32 +167,66 @@ pub enum UiEvent {
     // Local SQLite cache
     /// Cached conversations found at startup (thread id, type, last activity,
     /// read cursor).
-    CacheConversations {
-        convs: Vec<crate::db::StoredConversation>,
-    },
     /// A conversation's cached messages, restored from disk.
     ThreadCacheLoaded {
+        generation: u64,
         thread_id: String,
         messages: Vec<crate::db::StoredMessage>,
     },
     OlderCacheLoaded {
+        generation: u64,
         thread_id: String,
         messages: Vec<crate::db::StoredMessage>,
     },
     ThreadCacheFailed {
+        generation: u64,
         thread_id: String,
         reason: String,
+    },
+    MessageStored {
+        thread_id: String,
+        msg_id: String,
+        metadata: Vec<crate::db::StoredConversation>,
+        saved: bool,
+        notification: Option<Box<ZaloMessage>>,
+    },
+    CacheMetadata(Vec<crate::db::StoredConversation>),
+    SearchResults {
+        request_id: u64,
+        thread_id: String,
+        result: Result<Vec<crate::db::StoredMessage>, String>,
+    },
+    JumpToMessage {
+        thread_id: String,
+        msg_id: String,
+    },
+    WindowLoaded {
+        request_id: u64,
+        thread_id: String,
+        request: crate::db::WindowRequest,
+        result: Result<Vec<crate::db::StoredMessage>, String>,
     },
 
     // Reply and composer controls
     SetReplyingTo(Box<ZaloMessage>),
+    /// Forward a received message into another conversation (text only; the
+    /// Zalo Web protocol carries text in forwards). Opens the target picker.
+    ForwardMessage(Box<ZaloMessage>),
+    /// Forward target chosen: send the text into that conversation.
+    ForwardTo {
+        message: Box<ZaloMessage>,
+        to_tid: String,
+        to_ttype: ThreadType,
+    },
     /// A text send succeeded; the composer can be cleared.
     SendSucceeded {
-        text: String,
+        thread_id: String,
+        send_id: u64,
     },
     /// A text send failed; restore the draft if the composer is unchanged.
     SendFailed {
-        draft: String,
+        thread_id: String,
+        send_id: u64,
         reason: String,
     },
 
@@ -182,7 +236,12 @@ pub enum UiEvent {
         path: std::path::PathBuf,
     },
     SendSticker(Box<zca_rust::Sticker>),
-    StickerSearchResults(Vec<zca_rust::Sticker>),
+    StickerSearchResults {
+        request_id: u64,
+        result: Result<Vec<zca_rust::Sticker>, String>,
+    },
+    RecentStickersLoaded(Vec<zca_rust::Sticker>),
+    StickerSent(Box<zca_rust::Sticker>),
 
     // Group details panel
     GroupInfoLoaded {
@@ -195,15 +254,41 @@ pub enum UiEvent {
         reason: String,
     },
 
-    // Loaded image bytes for a message bubble
+    // Decoded still image or animation frames for a message bubble
     ImageLoaded {
+        view_generation: u64,
         msg_id: String,
         url: String,
-        bytes: Vec<u8>,
+        image: crate::image_decode::MessageImage,
+    },
+    OpenPhoto {
+        msg_id: String,
+        url: String,
+    },
+    PhotoLoaded {
+        pixels: crate::image_decode::Pixels,
+    },
+    /// The full-size photo could not be fetched (offline, expired URL); the
+    /// UI opens the conversation's cached thumbnail instead.
+    PhotoFailed {
+        msg_id: String,
+        url: String,
+        reason: String,
+    },
+    PreviewLoaded {
+        thread_id: String,
+        id: u64,
+        pixels: crate::image_decode::Pixels,
+    },
+    PreviewFailed {
+        thread_id: String,
+        id: u64,
+        reason: String,
     },
     /// An image download failed; the request is removed from tracking so it
     /// can be retried when the row is rebuilt.
     ImageFailed {
+        view_generation: u64,
         msg_id: String,
         url: String,
         reason: String,
@@ -236,17 +321,32 @@ pub enum UiEvent {
     },
     /// A pending attachment upload succeeded; remove it from the composer.
     AttachmentSent {
+        thread_id: String,
         id: u64,
         file_name: String,
     },
     /// A pending attachment upload failed; the item stays pending.
     AttachmentSendFailed {
+        thread_id: String,
         id: u64,
         reason: String,
     },
     /// The user removed a pending attachment from the composer strip.
     RemovePending {
+        thread_id: String,
         id: u64,
+    },
+    /// In-app playback: a voice message or video was downloaded to a
+    /// temporary file and can now be played.
+    MediaReady {
+        msg_id: String,
+        path: String,
+        is_video: bool,
+    },
+    /// In-app playback failed to download or store the media.
+    MediaFailed {
+        msg_id: String,
+        reason: String,
     },
     /// The user clicked a failed image in a message row to retry the download.
     RetryImage {

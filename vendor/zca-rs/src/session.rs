@@ -76,7 +76,8 @@ async fn get_login_info(http: &Http, creds: &Credentials) -> Result<Value> {
     params.push(("zpw_ver", API_VERSION.to_string()));
     params.push(("zpw_type", API_TYPE.to_string()));
 
-    let url = reqwest::Url::parse_with_params(&format!("{WPA}/getLoginInfo"), &params).map_err(Error::bad_url)?;
+    let url = reqwest::Url::parse_with_params(&format!("{WPA}/getLoginInfo"), &params)
+        .map_err(Error::bad_url)?;
     let res: Value = http
         .client
         .get(url)
@@ -87,11 +88,17 @@ async fn get_login_info(http: &Http, creds: &Credentials) -> Result<Value> {
         .json()
         .await?;
     let wire = res["data"].as_str().ok_or_else(|| {
-        Error::Auth(format!("getLoginInfo rejected (cookies expired? log in again): {}", brief(&res)))
+        Error::Auth(format!(
+            "getLoginInfo rejected (cookies expired? log in again): {}",
+            brief(&res)
+        ))
     })?;
     let decrypted: Value = serde_json::from_str(&crypto::decrypt_resp(&pe.encrypt_key, wire)?)?;
     if decrypted["error_code"].as_i64() != Some(0) {
-        return Err(Error::Auth(format!("getLoginInfo error: {}", brief(&decrypted))));
+        return Err(Error::Auth(format!(
+            "getLoginInfo error: {}",
+            brief(&decrypted)
+        )));
     }
     Ok(decrypted["data"].clone())
 }
@@ -105,7 +112,8 @@ async fn get_server_info(http: &Http, creds: &Credentials) -> Result<Value> {
     ];
     let sign = crypto::sign_key("getserverinfo", &params);
     params.push(("signkey", sign));
-    let url = reqwest::Url::parse_with_params(&format!("{WPA}/getServerInfo"), &params).map_err(Error::bad_url)?;
+    let url = reqwest::Url::parse_with_params(&format!("{WPA}/getServerInfo"), &params)
+        .map_err(Error::bad_url)?;
     let res: Value = http
         .client
         .get(url)
@@ -117,7 +125,10 @@ async fn get_server_info(http: &Http, creds: &Credentials) -> Result<Value> {
         .await?;
     let data = res["data"].clone();
     if data.is_null() {
-        return Err(Error::protocol(format!("getServerInfo error: {}", brief(&res))));
+        return Err(Error::protocol(format!(
+            "getServerInfo error: {}",
+            brief(&res)
+        )));
     }
     Ok(data)
 }
@@ -133,7 +144,15 @@ pub(crate) async fn login_cookie(http: &Http, creds: &Credentials) -> Result<Ses
     let uid = match &info["uid"] {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
-        other => return Err(Error::protocol(format!("login info without a usable uid ({})", match other { Value::Null => "missing", _ => "not a string or number" }))),
+        other => {
+            return Err(Error::protocol(format!(
+                "login info without a usable uid ({})",
+                match other {
+                    Value::Null => "missing",
+                    _ => "not a string or number",
+                }
+            )))
+        }
     };
     let ws_urls = info["zpw_ws"]
         .as_array()

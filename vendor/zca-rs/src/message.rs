@@ -252,15 +252,26 @@ fn bubble(title: &str, content: &Value, params: &Value) -> Option<Content> {
     }
     // call logs: params/content often mention a call or a duration (seconds)
     let blob = format!("{content} {params}").to_lowercase();
-    let is_call = blob.contains("call") || blob.contains("cuộc gọi") || blob.contains("voice") || blob.contains("video");
+    let is_call = blob.contains("call")
+        || blob.contains("cuộc gọi")
+        || blob.contains("voice")
+        || blob.contains("video");
     if !is_call {
-        return Some(Content::Notice { title: title.to_string() });
+        return Some(Content::Notice {
+            title: title.to_string(),
+        });
     }
     let dur = ["callDuration", "duration", "call_duration", "time"]
         .iter()
-        .find_map(|k| params[*k].as_i64().or_else(|| params[*k].as_str().and_then(|v| v.parse().ok())))
+        .find_map(|k| {
+            params[*k]
+                .as_i64()
+                .or_else(|| params[*k].as_str().and_then(|v| v.parse().ok()))
+        })
         .filter(|s| *s > 0 && *s < 86_400);
-    Some(Content::Call { duration_secs: dur.map(|d| d as u32) })
+    Some(Content::Call {
+        duration_secs: dur.map(|d| d as u32),
+    })
 }
 
 impl Content {
@@ -268,7 +279,9 @@ impl Content {
         let class = class_of(msg_type);
         // a sticker's content is sometimes that object as a JSON string
         let sticker_obj = match content {
-            Value::String(t) if class == Class::Sticker => serde_json::from_str::<Value>(t).ok().filter(Value::is_object),
+            Value::String(t) if class == Class::Sticker => serde_json::from_str::<Value>(t)
+                .ok()
+                .filter(Value::is_object),
             _ => None,
         };
         match sticker_obj.as_ref().unwrap_or(content) {
@@ -295,11 +308,26 @@ impl Content {
                         card,
                     }),
                     Class::Link => Content::Link(card),
-                    Class::Image => Content::Attachment(Attachment { kind: AttachmentKind::Image, card }),
-                    Class::Video => Content::Attachment(Attachment { kind: AttachmentKind::Video, card }),
-                    Class::Audio => Content::Attachment(Attachment { kind: AttachmentKind::Audio, card }),
-                    Class::File => Content::Attachment(Attachment { kind: AttachmentKind::File, card }),
-                    Class::Other => Content::Attachment(Attachment { kind: AttachmentKind::Other, card }),
+                    Class::Image => Content::Attachment(Attachment {
+                        kind: AttachmentKind::Image,
+                        card,
+                    }),
+                    Class::Video => Content::Attachment(Attachment {
+                        kind: AttachmentKind::Video,
+                        card,
+                    }),
+                    Class::Audio => Content::Attachment(Attachment {
+                        kind: AttachmentKind::Audio,
+                        card,
+                    }),
+                    Class::File => Content::Attachment(Attachment {
+                        kind: AttachmentKind::File,
+                        card,
+                    }),
+                    Class::Other => Content::Attachment(Attachment {
+                        kind: AttachmentKind::Other,
+                        card,
+                    }),
                 }
             }
             other => Content::Other(other.clone()),
@@ -309,7 +337,9 @@ impl Content {
 
 /// A size in pixels out of a JSON number or a string of digits (0 is no size).
 fn pixels(v: &Value) -> Option<u32> {
-    sticker_id(v).filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok())
+    sticker_id(v)
+        .filter(|n| *n > 0)
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 fn sticker_id(v: &Value) -> Option<u64> {
@@ -387,7 +417,9 @@ impl ZaloRef {
 
     /// `None` when the JSON is not a Zalo reference or has no message id.
     pub fn from_json(s: &str) -> Option<ZaloRef> {
-        serde_json::from_str(s).ok().filter(|r: &ZaloRef| !r.msg_id.is_empty())
+        serde_json::from_str(s)
+            .ok()
+            .filter(|r: &ZaloRef| !r.msg_id.is_empty())
     }
 
     /// The text quoted as `qmsg`: the message itself, for a text.
@@ -397,7 +429,9 @@ impl ZaloRef {
 
     /// The sticker picture URL, when this is a sticker message with an id.
     pub fn sticker_url(&self) -> Option<String> {
-        (class_of(&self.msg_type) == Class::Sticker).then(|| sticker_url(&self.content)).flatten()
+        (class_of(&self.msg_type) == Class::Sticker)
+            .then(|| sticker_url(&self.content))
+            .flatten()
     }
 }
 
@@ -447,15 +481,24 @@ impl ZaloMessage {
         let uid_from = id_of(&raw["uidFrom"])?;
         let id_to = id_of(&raw["idTo"]).unwrap_or_else(|| "0".into());
         let (thread_id, is_self) = thread_of(raw, thread_type, own_uid);
-        let uid_from = if uid_from == "0" { own_uid.to_string() } else { uid_from };
+        let uid_from = if uid_from == "0" {
+            own_uid.to_string()
+        } else {
+            uid_from
+        };
         let msg_id = id_of(&raw["msgId"]).or_else(|| id_of(&raw["realMsgId"]))?;
-        let ts = id_of(&raw["ts"]).and_then(|t| t.parse().ok()).unwrap_or_default();
+        let ts = id_of(&raw["ts"])
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_default();
         let msg_type = raw["msgType"].as_str().unwrap_or("").to_string();
         let content = Content::parse(&raw["content"], &msg_type);
         let quote = raw.get("quote").filter(|q| q.is_object()).map(|q| Quote {
             owner_id: id_of(&q["ownerId"]),
             from_name: q["fromD"].as_str().map(String::from),
-            text: q["msg"].as_str().filter(|m| !m.is_empty()).map(String::from),
+            text: q["msg"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .map(String::from),
             msg_id: id_of(&q["globalMsgId"]).filter(|i| i != "0"),
             cli_msg_id: id_of(&q["cliMsgId"]),
         });
@@ -536,10 +579,17 @@ impl Undo {
     /// An item of a `msgs` / `groupMsgs` list that is a recall (`content` is an object with
     /// `deleteMsg`, plus `globalMsgId`, `cliMsgId`, `srcId`, `destId`), else `None`.
     pub fn from_json(raw: &Value, thread_type: ThreadType, own_uid: &str) -> Option<Undo> {
-        let content = raw["content"].as_object().filter(|c| c.contains_key("deleteMsg"))?;
+        let content = raw["content"]
+            .as_object()
+            .filter(|c| c.contains_key("deleteMsg"))?;
         let (thread_id, _) = thread_of(raw, thread_type, own_uid);
         let id = |k: &str| content.get(k).and_then(id_of).filter(|v| v != "0");
-        Some(Undo { thread_id, thread_type, msg_id: id("globalMsgId"), cli_msg_id: id("cliMsgId") })
+        Some(Undo {
+            thread_id,
+            thread_type,
+            msg_id: id("globalMsgId"),
+            cli_msg_id: id("cliMsgId"),
+        })
     }
 }
 
@@ -565,16 +615,31 @@ impl Seen {
     pub fn from_json(data: &Value, thread_type: ThreadType, own_uid: &str) -> Vec<Seen> {
         let mut out = Vec::new();
         let ids = |e: &Value| -> Vec<String> {
-            let mut v: Vec<String> = [&e["msgId"], &e["realMsgId"]].into_iter().filter_map(id_of).collect();
+            let mut v: Vec<String> = [&e["msgId"], &e["realMsgId"]]
+                .into_iter()
+                .filter_map(id_of)
+                .collect();
             v.dedup();
             v
         };
         if thread_type.is_group() {
             for e in data["groupSeens"].as_array().into_iter().flatten() {
-                let (Some(gid), msg_ids) = (id_of(&e["groupId"]), ids(e)) else { continue };
-                for uid in e["seenUids"].as_array().into_iter().flatten().filter_map(id_of) {
+                let (Some(gid), msg_ids) = (id_of(&e["groupId"]), ids(e)) else {
+                    continue;
+                };
+                for uid in e["seenUids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(id_of)
+                {
                     if uid != own_uid && !msg_ids.is_empty() {
-                        out.push(Seen { thread_id: gid.clone(), thread_type, reader_id: uid, msg_ids: msg_ids.clone() });
+                        out.push(Seen {
+                            thread_id: gid.clone(),
+                            thread_type,
+                            reader_id: uid,
+                            msg_ids: msg_ids.clone(),
+                        });
                     }
                 }
             }
@@ -583,7 +648,12 @@ impl Seen {
                 let msg_ids = ids(e);
                 if let Some(uid) = id_of(&e["idTo"]).filter(|u| u != own_uid && u != "0") {
                     if !msg_ids.is_empty() {
-                        out.push(Seen { thread_id: uid.clone(), thread_type, reader_id: uid, msg_ids });
+                        out.push(Seen {
+                            thread_id: uid.clone(),
+                            thread_type,
+                            reader_id: uid,
+                            msg_ids,
+                        });
                     }
                 }
             }
@@ -611,13 +681,34 @@ impl Delivered {
     /// own devices are dropped.
     pub fn from_json(data: &Value, thread_type: ThreadType, own_uid: &str) -> Vec<Delivered> {
         let mut out = Vec::new();
-        let key = if thread_type.is_group() { "groupDelivereds" } else { "delivereds" };
+        let key = if thread_type.is_group() {
+            "groupDelivereds"
+        } else {
+            "delivereds"
+        };
         for e in data[key].as_array().into_iter().flatten() {
-            let Some(msg_id) = id_of(&e["msgId"]).or_else(|| id_of(&e["realMsgId"])) else { continue };
-            let user_ids: Vec<String> = e["deliveredUids"].as_array().into_iter().flatten().filter_map(id_of).filter(|u| u != own_uid).collect();
-            let thread = if thread_type.is_group() { id_of(&e["groupId"]) } else { user_ids.first().cloned() };
+            let Some(msg_id) = id_of(&e["msgId"]).or_else(|| id_of(&e["realMsgId"])) else {
+                continue;
+            };
+            let user_ids: Vec<String> = e["deliveredUids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(id_of)
+                .filter(|u| u != own_uid)
+                .collect();
+            let thread = if thread_type.is_group() {
+                id_of(&e["groupId"])
+            } else {
+                user_ids.first().cloned()
+            };
             if let (Some(thread_id), false) = (thread, user_ids.is_empty()) {
-                out.push(Delivered { thread_id, thread_type, user_ids, msg_id });
+                out.push(Delivered {
+                    thread_id,
+                    thread_type,
+                    user_ids,
+                    msg_id,
+                });
             }
         }
         out
@@ -643,11 +734,17 @@ mod tests {
     fn dm_from_other_and_from_self() {
         let incoming = json!({"msgId":"1","uidFrom":"42","idTo":"0","dName":"Alice","ts":"1700000000001","msgType":"webchat","content":"hello"});
         let m = dm(&incoming);
-        assert_eq!((m.thread_id.as_str(), m.is_self, m.d_name.as_str(), m.ts), ("42", false, "Alice", 1700000000001));
+        assert_eq!(
+            (m.thread_id.as_str(), m.is_self, m.d_name.as_str(), m.ts),
+            ("42", false, "Alice", 1700000000001)
+        );
         assert_eq!(m.text(), Some("hello"));
         let mine = json!({"msgId":"2","uidFrom":"0","idTo":"42","dName":"","ts":1700000000002u64,"msgType":"webchat","content":"test message"});
         let m = dm(&mine);
-        assert_eq!((m.thread_id.as_str(), m.is_self, m.uid_from.as_str()), ("42", true, ME));
+        assert_eq!(
+            (m.thread_id.as_str(), m.is_self, m.uid_from.as_str()),
+            ("42", true, ME)
+        );
         // the thread of my own message to nobody in particular is my own chat
         let notes = json!({"msgId":"3","uidFrom":"0","idTo":"0","ts":"1","msgType":"webchat","content":"x"});
         assert_eq!(dm(&notes).thread_id, ME);
@@ -658,13 +755,28 @@ mod tests {
     fn call_bubble_is_a_call_and_other_action_cards_are_notices() {
         let call = json!({"msgId":"9","uidFrom":"0","idTo":"42","ts":"1","msgType":"chat.recommended",
             "content":{"title":"sendBubbleMessage","params":"{\"callDuration\":28}","action":"recommened.voiceCall"}});
-        assert_eq!(dm(&call).content, Content::Call { duration_secs: Some(28) });
+        assert_eq!(
+            dm(&call).content,
+            Content::Call {
+                duration_secs: Some(28)
+            }
+        );
         let other = json!({"msgId":"8","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.recommended",
             "content":{"title":"sendBubbleMessage","params":"{}"}});
-        assert_eq!(dm(&other).content, Content::Notice { title: "sendBubbleMessage".into() });
+        assert_eq!(
+            dm(&other).content,
+            Content::Notice {
+                title: "sendBubbleMessage".into()
+            }
+        );
         // a call without a usable duration
         let no_dur = json!({"msgId":"7","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.recommended","content":{"title":"sendBubbleMessage","params":"{\"callDuration\":0,\"x\":\"call\"}"}});
-        assert_eq!(dm(&no_dur).content, Content::Call { duration_secs: None });
+        assert_eq!(
+            dm(&no_dur).content,
+            Content::Call {
+                duration_secs: None
+            }
+        );
     }
 
     #[test]
@@ -677,13 +789,33 @@ mod tests {
             "quote": {"ownerId": 1, "fromD": "Bob", "msg": "send the photo", "globalMsgId": 7000000000000000000u64}
         });
         let m = group(&raw);
-        assert_eq!((m.thread_id.as_str(), m.thread_type, m.msg_id.as_str()), ("2000000000000000002", ThreadType::Group, "7000000000000000001"));
-        let Content::Attachment(a) = &m.content else { panic!("{:?}", m.content) };
+        assert_eq!(
+            (m.thread_id.as_str(), m.thread_type, m.msg_id.as_str()),
+            (
+                "2000000000000000002",
+                ThreadType::Group,
+                "7000000000000000001"
+            )
+        );
+        let Content::Attachment(a) = &m.content else {
+            panic!("{:?}", m.content)
+        };
         assert_eq!(a.kind, AttachmentKind::Image);
         assert_eq!(a.card.url(), Some("https://f.zdn.vn/hd.jpg"));
         assert_eq!(a.card.thumb.as_deref(), Some("https://f.zdn.vn/t.jpg"));
         let q = m.quote.as_ref().unwrap();
-        assert_eq!((q.text.as_deref(), q.from_name.as_deref(), q.msg_id.as_deref()), (Some("send the photo"), Some("Bob"), Some("7000000000000000000")));
+        assert_eq!(
+            (
+                q.text.as_deref(),
+                q.from_name.as_deref(),
+                q.msg_id.as_deref()
+            ),
+            (
+                Some("send the photo"),
+                Some("Bob"),
+                Some("7000000000000000000")
+            )
+        );
         assert_eq!(m.raw["msgType"], "chat.photo", "the raw JSON is kept");
     }
 
@@ -705,20 +837,40 @@ mod tests {
         assert!(!mk(ME, me).mentions_me); // my own message
         let none = json!({"msgId":"1","uidFrom":"42","idTo":"0","ts":"1","msgType":"webchat","content":"hi"});
         assert!(!group(&none).mentions_me);
-        assert_eq!((mk("42", json!([{"uid": ME, "pos": 3, "len": 4}])).mentions[0].pos, 3), (3, 3));
+        assert_eq!(
+            (
+                mk("42", json!([{"uid": ME, "pos": 3, "len": 4}])).mentions[0].pos,
+                3
+            ),
+            (3, 3)
+        );
     }
 
     #[test]
     fn file_keeps_its_title_and_link_is_a_link() {
         let file = json!({"msgId":"3","uidFrom":"42","idTo":"0","ts":"1","msgType":"share.file",
             "content":{"title":"bao-cao-Q3.xlsx","href":"https://f.zdn.vn/f.xlsx","params":"{\"fileSize\":\"12345\"}"}});
-        let Content::Attachment(a) = dm(&file).content else { panic!() };
-        assert_eq!((a.kind, a.card.title.as_deref(), a.card.url()), (AttachmentKind::File, Some("bao-cao-Q3.xlsx"), Some("https://f.zdn.vn/f.xlsx")));
+        let Content::Attachment(a) = dm(&file).content else {
+            panic!()
+        };
+        assert_eq!(
+            (a.kind, a.card.title.as_deref(), a.card.url()),
+            (
+                AttachmentKind::File,
+                Some("bao-cao-Q3.xlsx"),
+                Some("https://f.zdn.vn/f.xlsx")
+            )
+        );
         assert_eq!(a.card.params["fileSize"], "12345");
         let link = json!({"msgId":"4","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.recommended",
             "content":{"title":"MR !377","href":"https://gitlab.example/mr/377"}});
-        let Content::Link(c) = dm(&link).content else { panic!() };
-        assert_eq!((c.title.as_deref(), c.href.as_deref()), (Some("MR !377"), Some("https://gitlab.example/mr/377")));
+        let Content::Link(c) = dm(&link).content else {
+            panic!()
+        };
+        assert_eq!(
+            (c.title.as_deref(), c.href.as_deref()),
+            (Some("MR !377"), Some("https://gitlab.example/mr/377"))
+        );
         // a content that is neither text nor a card
         let odd = json!({"msgId":"5","uidFrom":"42","idTo":"0","ts":"1","msgType":"webchat","content":null});
         assert_eq!(dm(&odd).content, Content::Other(Value::Null));
@@ -731,19 +883,38 @@ mod tests {
             "content":{"title":"","description":"","href":"https://f.example.test/cat.gif","thumb":"https://f.example.test/cat-t.jpg",
                        "params":"{\"width\":\"480\",\"height\":270}"}});
         let m = dm(&raw);
-        let Content::Gif(g) = &m.content else { panic!("{:?}", m.content) };
+        let Content::Gif(g) = &m.content else {
+            panic!("{:?}", m.content)
+        };
         assert_eq!(g.url.as_deref(), Some("https://f.example.test/cat.gif"));
-        assert_eq!((g.thumb.as_deref(), g.width, g.height), (Some("https://f.example.test/cat-t.jpg"), Some(480), Some(270)));
+        assert_eq!(
+            (g.thumb.as_deref(), g.width, g.height),
+            (
+                Some("https://f.example.test/cat-t.jpg"),
+                Some(480),
+                Some(270)
+            )
+        );
         assert_eq!(g.card.params["width"], "480");
         let hd = json!({"msgId":"21","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.gif",
             "content":{"href":"https://f.example.test/a.gif","params":"{\"hd\":\"https://f.example.test/hd.gif\"}","width":64,"height":"0"}});
-        let Content::Gif(g) = dm(&hd).content else { panic!() };
+        let Content::Gif(g) = dm(&hd).content else {
+            panic!()
+        };
         // the size may sit in the content itself; 0 is no size
-        assert_eq!((g.url.as_deref(), g.width, g.height), (Some("https://f.example.test/hd.gif"), Some(64), None));
+        assert_eq!(
+            (g.url.as_deref(), g.width, g.height),
+            (Some("https://f.example.test/hd.gif"), Some(64), None)
+        );
         // a GIF without a link is still a GIF; a photo stays an attachment
         let bare = json!({"msgId":"22","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.gif","content":{"title":""}});
-        let Content::Gif(g) = dm(&bare).content else { panic!() };
-        assert_eq!((g.url, g.thumb, g.width, g.height), (None, None, None, None));
+        let Content::Gif(g) = dm(&bare).content else {
+            panic!()
+        };
+        assert_eq!(
+            (g.url, g.thumb, g.width, g.height),
+            (None, None, None, None)
+        );
         let photo = json!({"msgId":"23","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.photo","content":{"href":"https://f.example.test/p.jpg"}});
         assert!(matches!(dm(&photo).content, Content::Attachment(_)));
         assert_eq!(m.raw["msgType"], "chat.gif", "the raw JSON is kept");
@@ -753,23 +924,47 @@ mod tests {
     fn a_sticker_has_the_cdn_picture_url_built_from_its_id() {
         let want = "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=2005&size=130";
         // as an object, with the id as a number or a string, and as a JSON string
-        assert_eq!(sticker_url(&json!({"id": 2005, "catId": 1002, "type": 1})).as_deref(), Some(want));
-        assert_eq!(sticker_url(&json!({"id": "2005", "catId": "1002", "type": 1})).as_deref(), Some(want));
-        assert_eq!(sticker_url(&json!("{\"catId\":1002,\"id\":2005,\"type\":1}")).as_deref(), Some(want));
+        assert_eq!(
+            sticker_url(&json!({"id": 2005, "catId": 1002, "type": 1})).as_deref(),
+            Some(want)
+        );
+        assert_eq!(
+            sticker_url(&json!({"id": "2005", "catId": "1002", "type": 1})).as_deref(),
+            Some(want)
+        );
+        assert_eq!(
+            sticker_url(&json!("{\"catId\":1002,\"id\":2005,\"type\":1}")).as_deref(),
+            Some(want)
+        );
         // no usable id: nothing to build (and nothing a crafted id could inject)
-        for bad in [json!({"catId": 1}), json!({"id": 0}), json!({"id": "1&x=2"}), json!("hello"), json!(null)] {
+        for bad in [
+            json!({"catId": 1}),
+            json!({"id": 0}),
+            json!({"id": "1&x=2"}),
+            json!("hello"),
+            json!(null),
+        ] {
             assert_eq!(sticker_url(&bad), None, "{bad}");
         }
         let raw = json!({"msgId":"77","uidFrom":"42","idTo":"0","dName":"Dave","ts":"1","msgType":"chat.sticker","content":{"id":2005,"catId":1002,"type":1}});
-        let Content::Sticker(s) = dm(&raw).content else { panic!() };
-        assert_eq!((s.id, s.cat_id, s.kind, s.url.as_deref()), (Some(2005), Some(1002), Some(1), Some(want)));
+        let Content::Sticker(s) = dm(&raw).content else {
+            panic!()
+        };
+        assert_eq!(
+            (s.id, s.cat_id, s.kind, s.url.as_deref()),
+            (Some(2005), Some(1002), Some(1), Some(want))
+        );
         // the same content as a JSON string is a sticker too, not a text of raw JSON
         let raw = json!({"msgId":"78","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.sticker","content":"{\"catId\":1002,\"id\":2005,\"type\":1}"});
-        let Content::Sticker(s) = dm(&raw).content else { panic!() };
+        let Content::Sticker(s) = dm(&raw).content else {
+            panic!()
+        };
         assert_eq!(s.url.as_deref(), Some(want));
         // a photo keeps its own URL and has no sticker picture
         let photo = json!({"msgId":"79","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.photo","content":{"href":"https://f.zdn.vn/p.jpg","id":5}});
-        let Content::Attachment(a) = dm(&photo).content else { panic!() };
+        let Content::Attachment(a) = dm(&photo).content else {
+            panic!()
+        };
         assert_eq!(a.card.url(), Some("https://f.zdn.vn/p.jpg"));
     }
 
@@ -777,7 +972,10 @@ mod tests {
     fn the_sticker_url_is_rebuilt_from_a_reference() {
         let raw = json!({"msgId":"77","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.sticker","content":{"id":2005,"catId":1002,"type":1}});
         let r = dm(&raw).reference();
-        assert_eq!(r.sticker_url().as_deref(), Some("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=2005&size=130"));
+        assert_eq!(
+            r.sticker_url().as_deref(),
+            Some("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=2005&size=130")
+        );
         let text = dm(&json!({"msgId":"1","uidFrom":"42","idTo":"0","ts":"1","msgType":"webchat","content":"hi"})).reference();
         assert_eq!(text.sticker_url(), None);
     }
@@ -789,20 +987,41 @@ mod tests {
             "content":{"globalMsgId":7000000000000000001u64,"cliMsgId":1700000000123u64,"deleteMsg":7000000000000000009u64,"srcId":1,"destId":2}});
         assert_eq!(
             Undo::from_json(&dm_undo, ThreadType::User, ME),
-            Some(Undo { thread_id: "42".into(), thread_type: ThreadType::User, msg_id: Some("7000000000000000001".into()), cli_msg_id: Some("1700000000123".into()) })
+            Some(Undo {
+                thread_id: "42".into(),
+                thread_type: ThreadType::User,
+                msg_id: Some("7000000000000000001".into()),
+                cli_msg_id: Some("1700000000123".into())
+            })
         );
         // my own recall from another device: the chat is the one I wrote to
         let mine = json!({"msgId":"1","uidFrom":"0","idTo":"42","content":{"globalMsgId":"55","cliMsgId":"0","deleteMsg":3}});
         let u = Undo::from_json(&mine, ThreadType::User, ME).unwrap();
-        assert_eq!((u.thread_id.as_str(), u.msg_id.as_deref(), u.cli_msg_id), ("42", Some("55"), None));
+        assert_eq!(
+            (u.thread_id.as_str(), u.msg_id.as_deref(), u.cli_msg_id),
+            ("42", Some("55"), None)
+        );
         // a group: the group, whoever recalled
         let grp = json!({"msgId":"1","uidFrom":"42","idTo":"2000000000000000002","content":{"globalMsgId":"56","cliMsgId":"57","deleteMsg":3}});
         let u = Undo::from_json(&grp, ThreadType::Group, ME).unwrap();
-        assert_eq!((u.thread_id.as_str(), u.msg_id.as_deref(), u.cli_msg_id.as_deref()), ("2000000000000000002", Some("56"), Some("57")));
+        assert_eq!(
+            (
+                u.thread_id.as_str(),
+                u.msg_id.as_deref(),
+                u.cli_msg_id.as_deref()
+            ),
+            ("2000000000000000002", Some("56"), Some("57"))
+        );
         // ordinary messages (text, cards) are not recalls
         let text = json!({"msgId":"2","uidFrom":"42","idTo":"0","ts":"1","msgType":"webchat","content":"hi"});
         let card = json!({"msgId":"3","uidFrom":"42","idTo":"0","ts":"1","msgType":"chat.photo","content":{"href":"https://f.zdn.vn/a.jpg"}});
-        assert_eq!((Undo::from_json(&text, ThreadType::User, ME), Undo::from_json(&card, ThreadType::User, ME)), (None, None));
+        assert_eq!(
+            (
+                Undo::from_json(&text, ThreadType::User, ME),
+                Undo::from_json(&card, ThreadType::User, ME)
+            ),
+            (None, None)
+        );
     }
 
     #[test]
@@ -812,16 +1031,29 @@ mod tests {
             "seens": [{"idTo": "42", "msgId": "7000000000000000002", "realMsgId": "7000000000000000009"}]});
         assert_eq!(
             Seen::from_json(&data, ThreadType::User, ME),
-            [Seen { thread_id: "42".into(), thread_type: ThreadType::User, reader_id: "42".into(), msg_ids: vec!["7000000000000000002".into(), "7000000000000000009".into()] }]
+            [Seen {
+                thread_id: "42".into(),
+                thread_type: ThreadType::User,
+                reader_id: "42".into(),
+                msg_ids: vec!["7000000000000000002".into(), "7000000000000000009".into()]
+            }]
         );
         assert_eq!(
             Delivered::from_json(&data, ThreadType::User, ME),
-            [Delivered { thread_id: "42".into(), thread_type: ThreadType::User, user_ids: vec!["42".into()], msg_id: "7000000000000000002".into() }]
+            [Delivered {
+                thread_id: "42".into(),
+                thread_type: ThreadType::User,
+                user_ids: vec!["42".into()],
+                msg_id: "7000000000000000002".into()
+            }]
         );
         // numeric ids, and my own read on another device, are handled
         let data = json!({"seens": [{"idTo": 42, "msgId": 5}, {"idTo": ME, "msgId": "6"}, {"idTo": "43"}]});
         let got = Seen::from_json(&data, ThreadType::User, ME);
-        assert_eq!((got.len(), got[0].reader_id.as_str(), got[0].msg_ids.clone()), (1, "42", vec!["5".to_string()]));
+        assert_eq!(
+            (got.len(), got[0].reader_id.as_str(), got[0].msg_ids.clone()),
+            (1, "42", vec!["5".to_string()])
+        );
         assert!(Seen::from_json(&json!({}), ThreadType::User, ME).is_empty());
         assert!(Delivered::from_json(&json!({}), ThreadType::User, ME).is_empty());
     }
@@ -833,10 +1065,20 @@ mod tests {
             {"msgId": "8", "groupId": "11", "seenUids": []}
         ]});
         let got = Seen::from_json(&data, ThreadType::Group, ME);
-        assert_eq!(got.iter().map(|g| (g.thread_id.as_str(), g.reader_id.as_str())).collect::<Vec<_>>(), [("2000000000000000002", "42"), ("2000000000000000002", "77")]);
+        assert_eq!(
+            got.iter()
+                .map(|g| (g.thread_id.as_str(), g.reader_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("2000000000000000002", "42"), ("2000000000000000002", "77")]
+        );
         assert_eq!(got[0].msg_ids, ["7000000000000000003"]);
         // a DM-shaped payload on the group path decodes to nothing
-        assert!(Seen::from_json(&json!({"seens": [{"idTo": "42", "msgId": "1"}]}), ThreadType::Group, ME).is_empty());
+        assert!(Seen::from_json(
+            &json!({"seens": [{"idTo": "42", "msgId": "1"}]}),
+            ThreadType::Group,
+            ME
+        )
+        .is_empty());
     }
 
     #[test]
@@ -845,19 +1087,41 @@ mod tests {
             "msgType": "webchat", "ttl": 30, "content": "meeting at 3", "propertyExt": {"color": 0, "size": 0, "type": 0, "subType": 0, "ext": "{}"}});
         let z = dm(&raw).reference();
         assert_eq!(
-            (z.msg_id.as_str(), z.cli_msg_id.as_str(), z.uid_from.as_str(), z.msg_type.as_str(), z.ts.as_str(), z.ttl, z.text()),
-            ("7000000000000000001", "1700000000123", "42", "webchat", "1700000000500", 30, Some("meeting at 3"))
+            (
+                z.msg_id.as_str(),
+                z.cli_msg_id.as_str(),
+                z.uid_from.as_str(),
+                z.msg_type.as_str(),
+                z.ts.as_str(),
+                z.ttl,
+                z.text()
+            ),
+            (
+                "7000000000000000001",
+                "1700000000123",
+                "42",
+                "webchat",
+                "1700000000500",
+                30,
+                Some("meeting at 3")
+            )
         );
         assert_eq!(z.property_ext["ext"], "{}");
         // my own message: the sender is my uid, never "0"
         let mine = json!({"msgId": "2", "cliMsgId": 77, "uidFrom": "0", "idTo": "42", "ts": 5, "msgType": "webchat", "content": "ok"});
         let z = dm(&mine).reference();
-        assert_eq!((z.uid_from.as_str(), z.cli_msg_id.as_str(), z.ts.as_str()), (ME, "77", "5"));
+        assert_eq!(
+            (z.uid_from.as_str(), z.cli_msg_id.as_str(), z.ts.as_str()),
+            (ME, "77", "5")
+        );
         // an attachment keeps its raw card (the quote's qmsgAttach is made of it) and its type
         let photo = json!({"msgId": "3", "cliMsgId": "4", "uidFrom": "42", "idTo": "0", "ts": "1", "msgType": "chat.photo",
             "content": {"title": "", "href": "https://f.zdn.vn/a.jpg", "thumb": "https://f.zdn.vn/t.jpg", "params": "{}"}});
         let z = ZaloRef::from_json(&dm(&photo).reference().to_json()).unwrap();
-        assert_eq!((z.msg_type.as_str(), z.text(), z.content["href"].as_str()), ("chat.photo", None, Some("https://f.zdn.vn/a.jpg")));
+        assert_eq!(
+            (z.msg_type.as_str(), z.text(), z.content["href"].as_str()),
+            ("chat.photo", None, Some("https://f.zdn.vn/a.jpg"))
+        );
         // not a reference: no id, or not JSON
         assert!(ZaloRef::from_json("{}").is_none() && ZaloRef::from_json("nope").is_none());
     }

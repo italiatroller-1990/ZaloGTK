@@ -28,7 +28,7 @@ pub struct NewChatDialog {
     create_btn: Button,
     found_user: Rc<RefCell<Option<UserBasic>>>,
     avatar_path: Rc<RefCell<Option<PathBuf>>>,
-    tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+    tx: crate::session_scope::Sender,
 }
 
 impl NewChatDialog {
@@ -38,7 +38,7 @@ impl NewChatDialog {
         parent: &adw::ApplicationWindow,
         friends: &HashMap<String, String>,
         avatars: Rc<RefCell<AvatarStore>>,
-        tx: futures_channel::mpsc::UnboundedSender<UiEvent>,
+        tx: crate::session_scope::Sender,
     ) -> Self {
         let dialog = gtk4::Window::builder()
             .title("New Chat / New Group")
@@ -335,7 +335,7 @@ mod tests {
             let parent = adw::ApplicationWindow::builder().application(&app).build();
             let (tx, _rx) = futures_channel::mpsc::unbounded();
             let avatars = AvatarStore::new(rt.handle().clone());
-            let dialog = NewChatDialog::new(&parent, &HashMap::new(), avatars, tx);
+            let dialog = NewChatDialog::new(&parent, &HashMap::new(), avatars, tx.into());
             let mut friends = HashMap::from([("1".into(), "Alice".into())]);
             dialog.refresh_friends(&friends);
             dialog.member_checks.borrow()["1"].set_active(true);

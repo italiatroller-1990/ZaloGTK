@@ -21,7 +21,7 @@ Sidebar search uses the same restored names as the conversation list. The group
 picker refreshes after contact updates without dropping checked members.
 
 The last successful names and avatar URLs are merged into `contacts.json` in
-the application data directory. Writes use a temporary file and atomic rename.
+the account's cache directory. Writes use a temporary file and atomic rename.
 The snapshot records the account UID; online restoration checks that UID.
 This adds no contact tables to SQLite and does not treat an empty or failed
 response as an instruction to delete saved contacts.
@@ -41,7 +41,7 @@ widget whose identity or URL has changed.
 Images live under `avatars/<SHA-256-of-URL>/avatar.png`, with a `metadata.json`
 record containing the URL and image filename. A changed URL selects a new cache
 entry. Corrupt or missing entries fall back to a fresh download. Downloads have
-a 15-second timeout, at most three redirects, a 512 KiB byte cap, and four
+a 30-second timeout per request, at most three redirects, a 512 KiB byte cap, and four
 concurrent loads. Decoding is bounded to 1024×1024 pixels and a 16 MiB decoder
 allocation budget; stored thumbnails are at most 96×96 pixels. Disk IO,
 decoding, and resizing run on worker threads. GTK receives decoded RGBA pixels.
@@ -50,17 +50,25 @@ avatar files without downloading missing images.
 
 ## SQLite and synchronization
 
-Schema version 3 adds two tables:
+Schema version 5 includes these history and recall tables:
 
 | Table | Purpose |
 | --- | --- |
-| `sync_state` | Per-thread-type older `lastId` cursor and timestamp of the last completed catch-up |
+| `history_state` | Per-thread-type older `lastId` cursor and timestamp of the last completed catch-up |
 | `recalled_messages` | Recall identifiers that prevent replayed history from restoring deleted messages |
 
-The existing conversations and messages remain in place. The migration seeds
-sync timestamps from existing rows and adds indexes for client-message IDs and
-recall lookups. Version 3 migration changes and its version update commit in
-one transaction. Newer database versions are not downgraded.
+Each account uses `accounts/<SHA-256-of-account-UID>/messages.db` under the
+application data directory. `last_account.json` records the account to restore
+for offline browsing. The legacy database is copied with `VACUUM INTO` to the
+account named in its saved contact metadata, including pending WAL data, while
+retaining the original. Account changes clear messages, contacts, drafts,
+attachments, and rendered rows; delayed cache results carry a generation so
+they cannot repopulate another account's view.
+
+Version 5 replaces the removed version 3 `sync_state` with `history_state`.
+Without a completed checkpoint, an existing cache recovers conservatively to
+its earliest saved message. A new account establishes its initial checkpoint
+from the newest page. Newer database versions are not downgraded.
 
 Live messages, history pages, receipts, reactions, and recalls use the existing
 database abstraction. A history page commits all affected conversations and
@@ -80,7 +88,8 @@ connection, catch-up starts at the newest page and continues until it crosses
 the last completed sync timestamp. Equal timestamps do not prematurely end the
 run. The completed timestamp advances only after the gap is filled, so an
 interrupted run can safely replay partially saved pages. Each automatic run is
-bounded to 24 pages; Retry continues a paused run. Scroll-up first loads older
+bounded to 24 pages per thread type, independently of the scroll-up budget;
+Retry continues a paused run. Scroll-up first loads older
 local pages, then requests server history using the saved older cursor.
 
 Database opening, migrations, reads, and writes run outside the GTK main
@@ -106,17 +115,13 @@ The listener exposes recall, receipt, and reaction events but no message-edit
 event. Offline recalls cannot be reconciled unless the API subsequently exposes
 them. Avatar refresh follows URL changes; there is no periodic validation of an
 unchanged URL. Non-friends without fetched profile metadata use initials.
-Contact caching is additive and does not process unfriend events. The existing
-message database remains a single local account cache; account isolation is a
-separate follow-up. History received beyond automatic paging limits requires
+Contact caching is additive and does not process unfriend events.
+History received beyond automatic paging limits requires
 further scroll-up or Retry.
 
-Both main-window three-dot menus also offer **Sync messages**. It catches up
-direct and group messages through the same synchronization path, continuing a
-paused run from its saved in-memory position. The action is disabled while
-disconnected or another history request is running. A persistent toast shows
-progress until both types finish; completion, failure, and connection loss are
-reported without discarding stored history.
+Recovery starts automatically on connection. A paused or failed recovery shows
+a toast with **Retry**, which resumes both paused thread types from their
+in-memory positions. Selecting a chat can also resume recovery for its type.
 
 ## Files changed
 
@@ -125,9 +130,9 @@ reported without discarding stored history.
 | GET decoding and friend metadata | `vendor/zca-rs/src/api.rs` |
 | Avatar cache and native widgets | `src/avatars.rs`, `src/ui/avatars.rs` |
 | Saved contact metadata | `src/contacts.rs` |
-| SQLite and catch-up policy | `src/db.rs`, `src/sync.rs`, `src/ui/synchronization.rs` |
+| SQLite and catch-up policy | `src/db.rs`, `src/history.rs`, `src/ui/history_io.rs` |
 | Task/event/startup integration | `src/tasks.rs`, `src/event.rs`, `src/main.rs`, `src/ui/mod.rs` |
-| Manual sync menu | `src/ui/dialogs.rs`, `src/ui/synchronization.rs` |
+| Account isolation and legacy import | `src/account_cache.rs`, `src/store.rs`, `src/ui/cache_io.rs` |
 | Identity and offline UI | `src/ui/sidebar.rs`, `src/ui/message_rows.rs`, `src/ui/new_chat.rs`, `src/ui/login.rs` |
 | GTK verification and paste correction | `src/ui/test_support.rs`, `src/ui/clipboard.rs` |
 | Dependencies and documentation | `Cargo.toml`, `Cargo.lock`, `README.md`, `docs/FEATURES.md`, this document |

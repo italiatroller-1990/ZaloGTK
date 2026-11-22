@@ -75,36 +75,53 @@ fn store_in_file(json: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
             .map_err(|e| e.to_string())?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+        file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, json).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 /// Remove every stored session (logout): the keyring entry and the file.
 pub fn clear() -> Result<(), String> {
-    let mut reported = Err("no stored session".to_string());
-    if let Ok(entry) = keyring::Entry::new(SERVICE, ACCOUNT) {
-        match entry.delete_credential() {
-            Ok(()) => reported = Ok(()),
-            Err(e) if !matches!(e, keyring::Error::NoEntry) => reported = Err(e.to_string()),
-            Err(_) => {}
-        }
-    }
-    match std::fs::remove_file(crate::store::credentials_path()) {
+    let keyring = keyring::Entry::new(SERVICE, ACCOUNT).and_then(|entry| entry.delete_credential());
+    let keyring = match keyring {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("system keyring: {e}")),
+    };
+    let file = match std::fs::remove_file(crate::store::credentials_path()) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => reported,
-        Err(e) => {
-            if reported.is_err() {
-                Err(e.to_string())
-            } else {
-                Ok(())
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("credentials file: {e}")),
+    };
+    deletion_result(keyring, file)
+}
+
+fn deletion_result(keyring: Result<(), String>, file: Result<(), String>) -> Result<(), String> {
+    let errors: Vec<_> = [keyring, file]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -121,6 +138,23 @@ pub fn to_json(creds: &Credentials) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_requires_both_stores_and_is_idempotent_when_absent() {
+        assert!(deletion_result(Ok(()), Ok(())).is_ok());
+        assert_eq!(
+            deletion_result(Err("locked keyring".into()), Ok(())).unwrap_err(),
+            "locked keyring"
+        );
+        assert_eq!(
+            deletion_result(Ok(()), Err("file denied".into())).unwrap_err(),
+            "file denied"
+        );
+        assert_eq!(
+            deletion_result(Err("keyring".into()), Err("file".into())).unwrap_err(),
+            "keyring; file"
+        );
+    }
 
     /// The stored form of a session must come back as it went in: the
     /// keyring and the file both hold exactly this JSON.

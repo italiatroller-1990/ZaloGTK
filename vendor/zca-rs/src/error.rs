@@ -96,8 +96,13 @@ impl From<tokio_tungstenite::tungstenite::Error> for Error {
 /// Only the `error_code` / `error_message` of a server answer, never the whole document
 /// (it can carry account details).
 pub(crate) fn brief(v: &serde_json::Value) -> String {
-    let code = v.get("error_code").map_or_else(|| "none".to_string(), |c| c.to_string());
-    let msg = v.get("error_message").and_then(|m| m.as_str()).unwrap_or_default();
+    let code = v
+        .get("error_code")
+        .map_or_else(|| "none".to_string(), |c| c.to_string());
+    let msg = v
+        .get("error_message")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default();
     format!("error_code {code}, error_message {msg:?}")
 }
 
@@ -127,10 +132,16 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        assert!(raw.to_string().contains("SECRETZCID"), "the test needs an error that has a URL: {raw}");
+        assert!(
+            raw.to_string().contains("SECRETZCID"),
+            "the test needs an error that has a URL: {raw}"
+        );
         let e = Error::from(raw);
         let text = format!("{e} / {e:?}");
-        assert!(!text.contains("SECRET") && !text.contains("example.invalid"), "{text}");
+        assert!(
+            !text.contains("SECRET") && !text.contains("example.invalid"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -138,6 +149,9 @@ mod tests {
         let v = serde_json::json!({"error_code": 114, "error_message": "bad", "data": {"display_name": "SECRETNAME", "zpw_enk": "KEY"}});
         let text = brief(&v);
         assert_eq!(text, "error_code 114, error_message \"bad\"");
-        assert_eq!(brief(&serde_json::json!({"data": "SECRET"})), "error_code none, error_message \"\"");
+        assert_eq!(
+            brief(&serde_json::json!({"data": "SECRET"})),
+            "error_code none, error_message \"\""
+        );
     }
 }

@@ -13,14 +13,15 @@ use gtk4::{gio, glib, DropTarget, Widget};
 use crate::event::UiEvent;
 use crate::pending;
 
-type Tx = futures_channel::mpsc::UnboundedSender<UiEvent>;
+type Tx = crate::session_scope::Sender;
 
 /// Install a drop target on the window: dropping files (from a file manager)
 /// or an image (screenshot tools) queues them as pending attachments.
-pub fn install_drop_target(window: &Widget, tx: Tx) {
+pub fn install_drop_target(window: &Widget, sender: impl Fn() -> Option<Tx> + 'static) {
     let drop = DropTarget::builder().actions(DragAction::COPY).build();
     drop.set_types(&[gdk::FileList::static_type(), gdk::Texture::static_type()]);
     drop.connect_drop(move |_, value, _, _| {
+        let Some(tx) = sender() else { return false };
         if let Ok(files) = value.get::<gdk::FileList>() {
             for file in files.files() {
                 ingest_file(file, tx.clone());
@@ -40,8 +41,9 @@ pub fn install_drop_target(window: &Widget, tx: Tx) {
 /// are refused before reading), then stream the bytes in 1 MiB chunks with a
 /// hard cap. All async; the main thread never blocks.
 pub fn ingest_file(file: gio::File, tx: Tx) {
-    glib::MainContext::default().spawn_local(async move {
+    tx.clone().spawn_local(async move {
         let result = async {
+            let _permit = pending::read_permit().await?;
             let info = file
                 .query_info_future(
                     "standard::display-name,standard::content-type,standard::size",
@@ -114,7 +116,29 @@ pub fn ingest_file(file: gio::File, tx: Tx) {
 /// (encoding can take a moment for large screenshots, so keep it off the main
 /// loop), then stage the bytes like a pasted clipboard image.
 pub fn ingest_texture(texture: gdk::Texture, tx: Tx) {
+    if let Err(reason) = crate::image_decode::validate_dimensions(
+        texture.width() as u32,
+        texture.height() as u32,
+        crate::image_decode::MESSAGE,
+    ) {
+        let _ = tx.unbounded_send(UiEvent::Notice {
+            text: format!("Could not attach dropped image: {reason}"),
+        });
+        return;
+    }
+    let scope = tx.scope.clone();
+    let permit = match pending::try_read_permit() {
+        Ok(permit) => permit,
+        Err(reason) => {
+            let _ = tx.unbounded_send(UiEvent::Notice { text: reason });
+            return;
+        }
+    };
     std::thread::spawn(move || {
+        let _permit = permit;
+        if scope.is_cancelled() {
+            return;
+        }
         let bytes = texture.save_to_png_bytes().to_vec();
         if bytes.len() as u64 > pending::MAX_CLIPBOARD_IMAGE_BYTES {
             let _ = tx.unbounded_send(UiEvent::Notice {
@@ -150,6 +174,7 @@ mod tests {
             let path = temp_path("small.txt");
             std::fs::write(&path, b"hello attachment").unwrap();
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
+            let tx: Tx = tx.into();
 
             ingest_file(gio::File::for_path(&path), tx);
             let mut event = None;
@@ -181,6 +206,7 @@ mod tests {
             file.set_len(pending::MAX_PENDING_FILE_BYTES + 1).unwrap();
             drop(file);
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
+            let tx: Tx = tx.into();
 
             ingest_file(gio::File::for_path(&path), tx);
             let mut event = None;
@@ -216,6 +242,7 @@ mod tests {
             let texture =
                 gdk::Texture::from_bytes(&glib::Bytes::from(&PNG_1PX[..])).expect("decode 1px png");
             let (tx, mut rx) = futures_channel::mpsc::unbounded::<UiEvent>();
+            let tx: Tx = tx.into();
 
             ingest_texture(texture, tx);
             let mut event = None;

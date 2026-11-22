@@ -15,11 +15,11 @@
 //! Derived from zca-js (MIT, Copyright (c) 2024 - 2025 RFS-ADRENO, truong9c2208,
 //! JustKemForFun); see `THIRD_PARTY_NOTICES.md` at the crate root.
 
+use crate::error::{Error, Result};
 use aes_gcm::aead::consts::U16;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::aes::{Aes128, Aes256};
 use aes_gcm::{AesGcm, Nonce};
-use crate::error::{Error, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::Value;
 use std::io::Read;
@@ -49,7 +49,10 @@ pub(crate) struct Frame {
 /// `None` for empty bodies (keep-alives).
 pub(crate) fn parse_frame(bytes: &[u8]) -> Result<Option<Frame>> {
     if bytes.len() < 4 {
-        return Err(Error::protocol(format!("frame shorter than header ({} bytes)", bytes.len())));
+        return Err(Error::protocol(format!(
+            "frame shorter than header ({} bytes)",
+            bytes.len()
+        )));
     }
     let version = bytes[0];
     let cmd = u16::from_le_bytes([bytes[1], bytes[2]]);
@@ -80,7 +83,10 @@ pub(crate) fn encode_frame(version: u8, cmd: u16, sub: u8, body: &Value) -> Vec<
 
 fn gcm_decrypt(key: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
     if blob.len() < 48 {
-        return Err(Error::protocol(format!("encrypted event too short ({} bytes)", blob.len())));
+        return Err(Error::protocol(format!(
+            "encrypted event too short ({} bytes)",
+            blob.len()
+        )));
     }
     let (iv, rest) = blob.split_at(16);
     let (aad, ct) = rest.split_at(16);
@@ -103,20 +109,32 @@ fn gcm_decrypt(key: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
 fn inflate(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if data.starts_with(&[0x1f, 0x8b]) {
-        if flate2::read::MultiGzDecoder::new(data).read_to_end(&mut out).is_ok() {
+        if flate2::read::MultiGzDecoder::new(data)
+            .read_to_end(&mut out)
+            .is_ok()
+        {
             return Ok(out);
         }
         out.clear();
     }
-    if flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).is_ok() {
+    if flate2::read::ZlibDecoder::new(data)
+        .read_to_end(&mut out)
+        .is_ok()
+    {
         return Ok(out);
     }
     out.clear();
-    if flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).is_ok() {
+    if flate2::read::DeflateDecoder::new(data)
+        .read_to_end(&mut out)
+        .is_ok()
+    {
         return Ok(out);
     }
     let head: String = data.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    Err(Error::protocol(format!("inflate event payload: not zlib/gzip/deflate ({} bytes, head {head})", data.len())))
+    Err(Error::protocol(format!(
+        "inflate event payload: not zlib/gzip/deflate ({} bytes, head {head})",
+        data.len()
+    )))
 }
 
 /// `decodeEventData(parsed, cipherKey)`.
@@ -132,8 +150,9 @@ pub(crate) fn decode_event_data(parsed: &Value, cipher_key: Option<&str>) -> Res
         1 => inflate(&B64.decode(data)?)?,
         2 | 3 => {
             let b64 = percent_encoding::percent_decode_str(data).decode_utf8()?;
-            let key = B64
-                .decode(cipher_key.ok_or_else(|| Error::protocol("encrypted event before cipher key"))?)?;
+            let key = B64.decode(
+                cipher_key.ok_or_else(|| Error::protocol("encrypted event before cipher key"))?,
+            )?;
             let plain = gcm_decrypt(&key, &B64.decode(b64.as_bytes())?)?;
             if kind == 2 {
                 inflate(&plain)?
@@ -152,7 +171,10 @@ mod tests {
 
     #[test]
     fn inflate_accepts_gzip_zlib_and_raw_deflate() {
-        use flate2::{write::{DeflateEncoder, GzEncoder, ZlibEncoder}, Compression};
+        use flate2::{
+            write::{DeflateEncoder, GzEncoder, ZlibEncoder},
+            Compression,
+        };
         use std::io::Write;
         let msg = br#"{"data":{"msgs":[]},"error_code":0}"#;
         let mut g = GzEncoder::new(Vec::new(), Compression::default());
@@ -161,7 +183,11 @@ mod tests {
         z.write_all(msg).unwrap();
         let mut d = DeflateEncoder::new(Vec::new(), Compression::default());
         d.write_all(msg).unwrap();
-        for blob in [g.finish().unwrap(), z.finish().unwrap(), d.finish().unwrap()] {
+        for blob in [
+            g.finish().unwrap(),
+            z.finish().unwrap(),
+            d.finish().unwrap(),
+        ] {
             assert_eq!(inflate(&blob).unwrap(), msg);
         }
         let e = inflate(&[0xde, 0xad, 0xbe, 0xef]).unwrap_err().to_string();
