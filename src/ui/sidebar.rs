@@ -201,7 +201,8 @@ pub fn conv_row_content(
     time.add_css_class("caption");
     time.add_css_class("dim-label");
 
-    // Header: name + (unread badge or timestamp), plus pin/mute markers.
+    // Header: name + pin/mute markers + last-activity time (always shown,
+    // even when there are unread messages).
     let head = Box::new(Orientation::Horizontal, 6);
     head.set_hexpand(true);
     head.append(&name);
@@ -219,28 +220,40 @@ pub fn conv_row_content(
         muted.set_tooltip_text(Some("Muted"));
         head.append(&muted);
     }
-    if conv.unread > 0 {
-        let pill = Label::new(Some(&conv.unread.to_string()));
-        pill.set_valign(Align::Center);
-        pill.add_css_class("unread-pill");
-        pill.add_css_class("caption");
-        head.append(&pill);
-    } else if !time_text.is_empty() {
+    if !time_text.is_empty() {
         head.append(&time);
     }
 
-    // Preview line
+    // Preview line: the last message plus the unread badge on the right.
+    let unread = conv.unread > 0;
+    if unread {
+        name.add_css_class("unread-name");
+    }
     let content = Box::new(Orientation::Vertical, 2);
     content.set_hexpand(true);
     content.append(&head);
     if !conv.preview.is_empty() {
         let preview = Label::new(Some(&conv.preview));
         preview.set_halign(Align::Start);
+        preview.set_hexpand(true);
         preview.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         preview.set_xalign(0.0);
         preview.add_css_class("caption");
-        preview.add_css_class("dim-label");
-        content.append(&preview);
+        preview.add_css_class(if unread {
+            "unread-preview"
+        } else {
+            "dim-label"
+        });
+        let preview_line = Box::new(Orientation::Horizontal, 6);
+        preview_line.append(&preview);
+        if unread {
+            let pill = Label::new(Some(&conv.unread.to_string()));
+            pill.set_valign(Align::Center);
+            pill.add_css_class("unread-pill");
+            pill.add_css_class("caption");
+            preview_line.append(&pill);
+        }
+        content.append(&preview_line);
     }
 
     let root = Box::new(Orientation::Horizontal, 12);

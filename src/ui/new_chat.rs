@@ -49,9 +49,13 @@ impl NewChatDialog {
             .build();
 
         let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&adw::WindowTitle::new("New Chat", "")));
         let close_btn = Button::from_icon_name("window-close-symbolic");
         close_btn.add_css_class("flat");
         header.pack_end(&close_btn);
+        // The header is the client-side title bar; without this the window
+        // would show both the WM decorations and the header bar.
+        dialog.set_titlebar(Some(&header));
 
         let content = Box::new(Orientation::Vertical, 0);
         content.set_spacing(12);
@@ -59,10 +63,7 @@ impl NewChatDialog {
         content.set_margin_bottom(12);
         content.set_margin_start(12);
         content.set_margin_end(12);
-        let root = Box::new(Orientation::Vertical, 0);
-        root.append(&header);
-        root.append(&content);
-        dialog.set_child(Some(&root));
+        dialog.set_child(Some(&content));
         let dialog_close = dialog.clone();
         close_btn.connect_clicked(move |_| dialog_close.close());
 

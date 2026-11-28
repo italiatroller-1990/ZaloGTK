@@ -28,7 +28,7 @@ listbox.navigation-sidebar row {
    =================================================================== */
 
 .bubble {
-    padding: 8px 12px;
+    padding: 9px 12px;
     border-radius: 16px;
     background-color: @zalogtk_bubble;
     color: @window_fg_color;
@@ -64,6 +64,21 @@ listbox.navigation-sidebar row {
     color: @zalogtk_dim_fg;
 }
 
+/* Delivery receipts on own messages: dim while only sent, brighter once
+   delivered, accent-colored once seen. These come after .caption so they
+   win the color cascade. */
+.receipt-sent {
+    color: @zalogtk_dim_fg;
+}
+
+.receipt-delivered {
+    color: mix(@window_bg_color, @window_fg_color, 0.8);
+}
+
+.receipt-seen {
+    color: @accent_bg_color;
+}
+
 .reaction-pill {
     padding: 2px 8px;
     border-radius: 999px;
@@ -73,6 +88,25 @@ listbox.navigation-sidebar row {
 .bubble.own .reaction-pill {
     background-color: mix(@accent_bg_color, @accent_fg_color, 0.25);
     color: @accent_fg_color;
+}
+
+/* Buttons of the right-click reaction picker. */
+button.reaction-btn {
+    padding: 4px 8px;
+    border-radius: 999px;
+    font-size: 130%;
+}
+
+/* ===================================================================
+   Date chips (day separators between messages)
+   =================================================================== */
+
+.date-chip {
+    background-color: mix(@window_bg_color, @window_fg_color, 0.07);
+    color: @zalogtk_dim_fg;
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-size: 90%;
 }
 
 /* ===================================================================
@@ -142,6 +176,15 @@ listbox.navigation-sidebar row {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
     font-weight: 700;
+}
+
+/* Unread conversations in the sidebar: bold name, brighter preview. */
+.unread-name {
+    font-weight: 700;
+}
+
+.unread-preview {
+    color: mix(@window_bg_color, @window_fg_color, 0.8);
 }
 .quote {
   border-left: 3px solid @accent_color;

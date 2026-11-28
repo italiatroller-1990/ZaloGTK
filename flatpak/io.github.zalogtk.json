@@ -33,8 +33,9 @@
         "install -Dm755 target/release/zalogtk /app/bin/zalogtk",
         "install -Dm644 data/io.github.zalogtk.desktop /app/share/applications/io.github.zalogtk.desktop",
         "install -Dm644 data/io.github.zalogtk.metainfo.xml /app/share/metainfo/io.github.zalogtk.metainfo.xml",
-        "install -Dm644 data/icons/io.github.zalogtk.svg /app/share/icons/hicolor/scalable/apps/io.github.zalogtk.svg",
-        "install -Dm644 data/icons/io.github.zalogtk-symbolic.svg /app/share/icons/hicolor/symbolic/apps/io.github.zalogtk-symbolic.svg"
+        "install -Dm644 data/icons/hicolor/scalable/apps/io.github.zalogtk.svg /app/share/icons/hicolor/scalable/apps/io.github.zalogtk.svg",
+        "install -Dm644 data/icons/hicolor/symbolic/apps/io.github.zalogtk-symbolic.svg /app/share/icons/hicolor/symbolic/apps/io.github.zalogtk-symbolic.svg",
+        "install -Dm644 data/icons/hicolor/symbolic/actions/sticker-symbolic.svg /app/share/icons/hicolor/symbolic/actions/sticker-symbolic.svg"
       ],
       "sources": [
         {

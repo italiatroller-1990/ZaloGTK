@@ -751,7 +751,10 @@ impl AppState {
                     if st.selected.as_deref() == Some(&thread_id) {
                         st.restore_composer();
                     }
-                    st.set_status(&format!("Send failed: {reason}"));
+                    st.set_status(&format!(
+                        "Send failed: {reason}{}",
+                        self_send_failure_hint(&st.own_uid, &thread_id)
+                    ));
                 }
                 UiEvent::SendAttachment { path } => {
                     if let (Some(selected), Some(client)) = (
@@ -841,7 +844,10 @@ impl AppState {
                                     }
                                     Err(e) => {
                                         let _ = tx.unbounded_send(UiEvent::Notice {
-                                            text: format!("Sticker send failed: {e}"),
+                                            text: format!(
+                                                "Sticker send failed: {e}{}",
+                                                self_send_failure_hint(&own_uid, &tid)
+                                            ),
                                         });
                                     }
                                 }
@@ -1065,6 +1071,7 @@ impl AppState {
                         };
                         let rt = st.rt.clone();
                         let tx = st.tx.clone();
+                        let own_uid = st.own_uid.clone();
                         rt.spawn(async move {
                             match client.forward(&to_tid, to_ttype, &text).await {
                                 Ok(_) => {
@@ -1074,7 +1081,10 @@ impl AppState {
                                 }
                                 Err(e) => {
                                     let _ = tx.unbounded_send(UiEvent::Notice {
-                                        text: format!("Forward failed: {e}"),
+                                        text: format!(
+                                            "Forward failed: {e}{}",
+                                            self_send_failure_hint(&own_uid, &to_tid)
+                                        ),
                                     });
                                 }
                             }
@@ -1129,7 +1139,10 @@ impl AppState {
                             .set_state(id, PendingState::Failed(reason.clone()));
                     }
                     pending_dirty = st.selected.as_deref() == Some(&thread_id);
-                    st.set_status(&format!("Upload failed: {reason}"));
+                    st.set_status(&format!(
+                        "Upload failed: {reason}{}",
+                        self_send_failure_hint(&st.own_uid, &thread_id)
+                    ));
                 }
             }
         }
@@ -2222,7 +2235,33 @@ impl AppState {
             .skip(start)
             .take(history_view::RENDER_LIMIT)
             .collect();
-        let desired_ids: Vec<String> = visible.iter().map(|m| m.msg_id.clone()).collect();
+        // Render items: the visible messages plus a date chip before the first
+        // one and at every local-day boundary. Consecutive messages from the
+        // same sender (same day, under five minutes apart) are grouped: their
+        // rows skip the identity line and tuck in under the bubble above.
+        let now = chrono::Local::now();
+        let mut items: Vec<RenderItem> = Vec::new();
+        for m in &visible {
+            let (grouped, need_chip) = match items.last() {
+                None => (false, true),
+                Some(RenderItem::Chip { .. }) => (false, false),
+                Some(RenderItem::Message { msg: p, .. }) => {
+                    let grouped = groups_with(p, m);
+                    (
+                        grouped,
+                        !grouped && local_day_key(p.ts) != local_day_key(m.ts),
+                    )
+                }
+            };
+            if need_chip {
+                items.push(RenderItem::Chip {
+                    key: format!("date:{}", local_day_key(m.ts)),
+                    label: day_chip_label(m.ts, now),
+                });
+            }
+            items.push(RenderItem::Message { msg: m, grouped });
+        }
+        let desired_ids: Vec<String> = items.iter().map(|item| item.key()).collect();
         let desired: HashSet<&str> = desired_ids.iter().map(String::as_str).collect();
         if let Some(main) = &self.main {
             main.history_label.set_text(
@@ -2239,6 +2278,14 @@ impl AppState {
             main.newer_btn
                 .set_sensitive(!self.view_latest && !self.window_loading);
             main.latest_btn.set_visible(!self.view_latest);
+            // The paging row only takes up space while it has something to
+            // say: hidden when reading the newest messages, shown while
+            // browsing history or loading.
+            main.history_controls.set_visible(
+                !self.view_latest
+                    || self.window_loading
+                    || self.cache_loading.contains(&selected),
+            );
         }
 
         // Signature of the decorations (receipts + reactions) of the rendered
@@ -2290,6 +2337,13 @@ impl AppState {
                 None
             };
 
+        // The rows currently in the list, in order — the diff below uses this
+        // to spot rows whose grouping context (their predecessor) changed.
+        let old_keys: Vec<String> = (0..list.observe_children().n_items())
+            .filter_map(|index| list.row_at_index(index as i32))
+            .map(|row| row.widget_name().to_string())
+            .collect();
+
         if needs_full {
             MainUi::clear_rows(&list);
             self.image_rows.clear();
@@ -2308,10 +2362,43 @@ impl AppState {
             self.save_buttons
                 .retain(|id, _| desired.contains(id.as_str()));
         }
-        let existing: HashMap<_, _> = (0..list.observe_children().n_items())
+        let mut existing: HashMap<_, _> = (0..list.observe_children().n_items())
             .filter_map(|index| list.row_at_index(index as i32))
             .map(|row| (row.widget_name().to_string(), row))
             .collect();
+
+        // Grouping context depends on a row's predecessor, so whenever the
+        // list changes shape mid-way — anything that is not a pure append at
+        // the bottom — the row that follows the change must be rebuilt with
+        // fresh context (drop it here; the render loop below recreates it).
+        if !needs_full {
+            let mut rebuild_followers: HashSet<String> = HashSet::new();
+            let present: HashSet<&str> = old_keys.iter().map(String::as_str).collect();
+            for (index, key) in old_keys.iter().enumerate() {
+                if !desired.contains(key.as_str()) {
+                    if let Some(next) = old_keys.get(index + 1) {
+                        if desired.contains(next.as_str()) {
+                            rebuild_followers.insert(next.clone());
+                        }
+                    }
+                }
+            }
+            for (index, item) in items.iter().enumerate() {
+                if !present.contains(item.key().as_str()) {
+                    if let Some(next) = items.get(index + 1) {
+                        let next_key = next.key();
+                        if present.contains(next_key.as_str()) {
+                            rebuild_followers.insert(next_key);
+                        }
+                    }
+                }
+            }
+            for key in &rebuild_followers {
+                if let Some(row) = existing.remove(key.as_str()) {
+                    list.remove(&row);
+                }
+            }
+        }
 
         let ctx = RowCtx {
             thread_id: &selected,
@@ -2323,46 +2410,71 @@ impl AppState {
         };
         let mut appended = false;
         let mut saves: Vec<SaveTarget> = Vec::new();
-        for (row_index, m) in visible.iter().copied().enumerate() {
-            if let Some(row) = existing.get(&m.msg_id) {
-                if row.index() != row_index as i32 {
-                    list.remove(row);
-                    list.insert(row, row_index as i32);
+        for (row_index, item) in items.iter().enumerate() {
+            let key = item.key();
+            match item {
+                RenderItem::Chip { label, .. } => {
+                    if let Some(row) = existing.get(key.as_str()) {
+                        if row.index() != row_index as i32 {
+                            list.remove(row);
+                            list.insert(row, row_index as i32);
+                        }
+                        continue;
+                    }
+                    let row = gtk4::ListBoxRow::builder()
+                        .child(&message_rows::date_chip_row(label))
+                        .selectable(false)
+                        .activatable(false)
+                        .build();
+                    row.set_widget_name(&key);
+                    list.insert(&row, row_index as i32);
+                    appended = true;
                 }
-                continue;
-            }
-            let deco = RowDeco {
-                receipt: t.receipt_of(&m.msg_id),
-                reactions: t.reactions_of(&m.msg_id).to_vec(),
-            };
-            let (content, images, row_saves) = message_row(m, deco, &ctx);
-            let row = gtk4::ListBoxRow::builder()
-                .child(&content)
-                .selectable(false)
-                .activatable(false)
-                .build();
-            row.set_widget_name(&m.msg_id);
-            list.insert(&row, row_index as i32);
-            for (slot, url) in images {
-                let key = format!("{}:{}", m.msg_id, url);
-                // Reuse a cached texture immediately; only fetch when neither
-                // cached nor already in flight.
-                if let Some(image) = self.image_cache.get(&key) {
-                    slot.show(image);
-                } else if self.image_requests.insert(key) {
-                    let tx = self.tx.clone();
-                    self.rt.spawn_in(
-                        self.image_scope.clone(),
-                        tasks::fetch_image(url, m.msg_id.clone(), self.image_generation, tx),
-                    );
+                RenderItem::Message { msg: m, grouped } => {
+                    if let Some(row) = existing.get(key.as_str()) {
+                        if row.index() != row_index as i32 {
+                            list.remove(row);
+                            list.insert(row, row_index as i32);
+                        }
+                        continue;
+                    }
+                    // A rebuilt row gets fresh image slots; drop the stale
+                    // mapping so texture events only reach the new ones.
+                    self.image_rows.remove(&m.msg_id);
+                    let deco = RowDeco {
+                        receipt: t.receipt_of(&m.msg_id),
+                        reactions: t.reactions_of(&m.msg_id).to_vec(),
+                    };
+                    let (content, images, row_saves) = message_row(m, deco, &ctx, *grouped);
+                    let row = gtk4::ListBoxRow::builder()
+                        .child(&content)
+                        .selectable(false)
+                        .activatable(false)
+                        .build();
+                    row.set_widget_name(&m.msg_id);
+                    list.insert(&row, row_index as i32);
+                    for (slot, url) in images {
+                        let key = format!("{}:{}", m.msg_id, url);
+                        // Reuse a cached texture immediately; only fetch when
+                        // neither cached nor already in flight.
+                        if let Some(image) = self.image_cache.get(&key) {
+                            slot.show(image);
+                        } else if self.image_requests.insert(key) {
+                            let tx = self.tx.clone();
+                            self.rt.spawn_in(
+                                self.image_scope.clone(),
+                                tasks::fetch_image(url, m.msg_id.clone(), self.image_generation, tx),
+                            );
+                        }
+                        self.image_rows
+                            .entry(m.msg_id.clone())
+                            .or_default()
+                            .push(slot);
+                    }
+                    saves.extend(row_saves);
+                    appended = true;
                 }
-                self.image_rows
-                    .entry(m.msg_id.clone())
-                    .or_default()
-                    .push(slot);
             }
-            saves.extend(row_saves);
-            appended = true;
         }
         self.chat_selected = Some(selected.clone());
         self.chat_rendered = desired_ids;
@@ -3198,11 +3310,79 @@ mod search_tests {
 
 pub use crate::model::preview_text;
 
+/// Context appended to send failures aimed at the self-chat: Zalo's web API
+/// rejects messages addressed to the sender's own uid (error 114 on the DM
+/// send endpoint), so notes to "Cloud của tôi" cannot go through unofficial
+/// clients. The bare server code alone would read like a bug.
+fn self_send_failure_hint(own_uid: &str, thread_id: &str) -> &'static str {
+    if !own_uid.is_empty() && thread_id == own_uid {
+        " (Zalo's web API refuses messages to the self-chat — Cloud của tôi — so notes to yourself cannot be sent yet)"
+    } else {
+        ""
+    }
+}
+
 pub fn time_str(ts_ms: i64) -> String {
     use chrono::{Local, TimeZone};
     match Local.timestamp_millis_opt(ts_ms).single() {
         Some(dt) => dt.format("%H:%M").to_string(),
         None => String::new(),
+    }
+}
+
+/// The local calendar day of a timestamp, as `YYYY-MM-DD` (date-chip keys).
+pub(crate) fn local_day_key(ts_ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ts_ms).single() {
+        Some(dt) => dt.format("%Y-%m-%d").to_string(),
+        None => String::new(),
+    }
+}
+
+/// Human label for a date chip: Today / Yesterday / the weekday within the
+/// last week / `28 Nov` (with the year when it differs from the current one).
+pub(crate) fn day_chip_label(ts_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return String::new();
+    };
+    match (now.date_naive() - dt.date_naive()).num_days() {
+        0 => "Today".to_string(),
+        1 => "Yesterday".to_string(),
+        d if (1..7).contains(&d) => dt.format("%A").to_string(),
+        _ if dt.year() == now.year() => dt.format("%d %b").to_string(),
+        _ => dt.format("%d %b %Y").to_string(),
+    }
+}
+
+/// Whether `m` continues a run from `prev` — same sender and direction, same
+/// local day, under five minutes apart — so its row can skip the identity
+/// line (avatar + sender + time) and tuck in under the bubble above.
+pub(crate) fn groups_with(prev: &ZaloMessage, m: &ZaloMessage) -> bool {
+    // Own messages all show as "You", whatever `uid_from` Zalo reported: the
+    // own uid, or "0" when the field is missing. The self-chat ("Cloud của
+    // tôi") mixes both, so compare ids only for other people's messages.
+    let same_sender = m.is_self || prev.uid_from == m.uid_from;
+    prev.is_self == m.is_self
+        && same_sender
+        && local_day_key(prev.ts) == local_day_key(m.ts)
+        && m.ts >= prev.ts
+        && m.ts - prev.ts < 5 * 60 * 1000
+}
+
+/// One row of the rendered chat: a message or a date-chip separator.
+enum RenderItem<'a> {
+    Chip { key: String, label: String },
+    Message { msg: &'a ZaloMessage, grouped: bool },
+}
+
+impl RenderItem<'_> {
+    /// The widget name that identifies this row in the ListBox.
+    fn key(&self) -> String {
+        match self {
+            RenderItem::Chip { key, .. } => key.clone(),
+            RenderItem::Message { msg, .. } => msg.msg_id.clone(),
+        }
     }
 }
 
@@ -3234,6 +3414,163 @@ mod tests {
             "me",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn self_send_failures_explain_the_cloud_limitation() {
+        let hint = super::self_send_failure_hint("me", "me");
+        assert!(hint.contains("Cloud của tôi"), "the self-chat gets the hint");
+        assert_eq!(super::self_send_failure_hint("me", "friend"), "");
+        assert_eq!(super::self_send_failure_hint("", "me"), "");
+    }
+
+    #[test]
+    fn date_chips_label_days_without_needing_gtk() {
+        use chrono::TimeZone;
+        // 2026-11-28 is a Saturday; fix the clock so labels are exact.
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 11, 28, 15, 0, 0)
+            .unwrap();
+        let at = |y: i32, mo: u32, d: u32, h: u32| {
+            chrono::Local
+                .with_ymd_and_hms(y, mo, d, h, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        assert_eq!(super::day_chip_label(at(2026, 11, 28, 15), now), "Today");
+        assert_eq!(super::day_chip_label(at(2026, 11, 28, 0), now), "Today");
+        assert_eq!(super::day_chip_label(at(2026, 11, 27, 23), now), "Yesterday");
+        assert_eq!(super::day_chip_label(at(2026, 11, 25, 9), now), "Wednesday");
+        assert_eq!(super::day_chip_label(at(2026, 11, 19, 9), now), "19 Nov");
+        assert_eq!(
+            super::day_chip_label(at(2025, 11, 28, 9), now),
+            "28 Nov 2025"
+        );
+    }
+
+    #[test]
+    fn grouping_breaks_on_sender_gap_day_and_order() {
+        use chrono::TimeZone;
+        let day = chrono::Local
+            .with_ymd_and_hms(2026, 11, 28, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let minute = 60 * 1000;
+        let first = test_message("m1", "friend", day);
+        let mut second = test_message("m2", "friend", day + minute);
+        assert!(super::groups_with(&first, &second));
+        // A run breaks when the gap exceeds five minutes.
+        second.ts = day + 11 * minute;
+        assert!(!super::groups_with(&first, &second));
+        second.ts = day + minute;
+        // ...when the sender changes...
+        let other = test_message("m2", "other", day + minute);
+        assert!(!super::groups_with(&first, &other));
+        // ...when the direction changes...
+        let mut own = test_message("m2", "me", day + minute);
+        own.is_self = true;
+        assert!(!super::groups_with(&first, &own));
+        assert!(super::groups_with(&own, &own));
+        // Own messages group whatever uid_from says ("me" or "0"): all of
+        // them are "You", and the self-chat mixes both.
+        let mut own_zero = test_message("m3", "0", day + 2 * minute);
+        own_zero.is_self = true;
+        assert!(super::groups_with(&own, &own_zero));
+        // ...when the local day differs...
+        let next_day = test_message("m2", "friend", day + 26 * 60 * minute);
+        assert!(!super::groups_with(&first, &next_day));
+        // ...and when the order is inverted (out-of-order history loads).
+        let earlier = test_message("m0", "friend", day - minute);
+        assert!(!super::groups_with(&second, &earlier));
+        // The key is a pure function of the timestamp's local day.
+        assert_eq!(
+            super::local_day_key(day),
+            chrono::Local
+                .timestamp_millis_opt(day)
+                .single()
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn self_chat_renders_as_one_run_of_own_messages() {
+        use gtk4::prelude::*;
+        super::test_support::run_gtk_test(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let state = test_state(&rt);
+            use chrono::TimeZone;
+            let noon = chrono::Local
+                .with_ymd_and_hms(2026, 11, 28, 12, 0, 0)
+                .unwrap()
+                .timestamp_millis();
+            let minute = 60 * 1000;
+            {
+                let mut st = state.borrow_mut();
+                // "Cloud của tôi" is the own-uid thread: every message in it
+                // is the account's own, with uid_from "me" or "0".
+                for (id, uid, ts) in [
+                    ("c1", "me", noon),
+                    ("c2", "me", noon + minute),
+                    ("c3", "0", noon + 2 * minute),
+                ] {
+                    let message = test_message(id, uid, ts);
+                    assert_eq!(message.thread_id, st.own_uid);
+                    assert!(message.is_self);
+                    st.ingest_with_render(message, false, false);
+                }
+                st.select_thread("me");
+                assert_eq!(
+                    st.name_of("me", zca_rust::ThreadType::User, ""),
+                    "Cloud của tôi ☁️"
+                );
+            }
+            let list = state.borrow().main.as_ref().unwrap().messages.clone();
+            let rows: Vec<gtk4::ListBoxRow> = (0..list.observe_children().n_items() as i32)
+                .filter_map(|index| list.row_at_index(index))
+                .collect();
+            let names: Vec<String> = rows
+                .iter()
+                .map(|row| row.widget_name().to_string())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    format!("date:{}", super::local_day_key(noon)),
+                    "c1".to_string(),
+                    "c2".to_string(),
+                    "c3".to_string()
+                ]
+            );
+            fn has_avatar(widget: &gtk4::Widget) -> bool {
+                if widget.downcast_ref::<libadwaita::Avatar>().is_some() {
+                    return true;
+                }
+                let mut child = widget.first_child();
+                while let Some(current) = child {
+                    if has_avatar(&current) {
+                        return true;
+                    }
+                    child = current.next_sibling();
+                }
+                false
+            }
+            // Only the first message of the run carries the identity line.
+            assert!(has_avatar(rows[1].child().as_ref().unwrap()));
+            assert!(
+                !has_avatar(rows[2].child().as_ref().unwrap()),
+                "c2 is grouped under c1"
+            );
+            assert!(
+                !has_avatar(rows[3].child().as_ref().unwrap()),
+                "c3 groups although its uid_from is \"0\""
+            );
+            state.borrow().main.as_ref().unwrap().window.destroy();
+        });
     }
 
     fn test_state_events(
@@ -3297,27 +3634,21 @@ mod tests {
                 );
                 assert_eq!(st.threads["43"].unread_count(), 1);
             }
-            let first = state
-                .borrow()
-                .main
-                .as_ref()
-                .unwrap()
-                .messages
-                .row_at_index(0)
-                .unwrap();
+            let messages_list = state.borrow().main.as_ref().unwrap().messages.clone();
+            // Rows are keyed by message id; the date chip in front of the
+            // first message shifts plain index-0 lookups.
+            let row_named = |id: &str| {
+                (0..messages_list.observe_children().n_items() as i32)
+                    .filter_map(|index| messages_list.row_at_index(index))
+                    .find(|row| row.widget_name().as_str() == id)
+            };
+            let first = row_named("1").unwrap();
             super::AppState::handle(
                 &state,
                 crate::event::UiEvent::Message(Box::new(test_message("3", "42", 300))),
             );
             assert_eq!(
-                state
-                    .borrow()
-                    .main
-                    .as_ref()
-                    .unwrap()
-                    .messages
-                    .row_at_index(0)
-                    .as_ref(),
+                row_named("1").as_ref(),
                 Some(&first),
                 "an appended message reuses the existing rows"
             );
@@ -3330,14 +3661,7 @@ mod tests {
                     icon_code: Some("/-heart".into()),
                 },
             );
-            let reacted = state
-                .borrow()
-                .main
-                .as_ref()
-                .unwrap()
-                .messages
-                .row_at_index(0)
-                .unwrap();
+            let reacted = row_named("1").unwrap();
             assert_ne!(
                 reacted, first,
                 "reaction events refresh the decorated row immediately"
@@ -4330,13 +4654,23 @@ mod tests {
             st.refresh_chat();
             assert_eq!(st.threads["42"].messages.len(), 600);
             let list = st.main.as_ref().unwrap().messages.clone();
-            assert_eq!(list.observe_children().n_items(), 200);
-            let overlap = list.row_at_index(0).unwrap();
+            // 200 messages plus the date chip in front of them (the test
+            // messages share one day, so exactly one chip).
+            assert_eq!(list.observe_children().n_items(), 201);
+            let overlap_index = (0..list.observe_children().n_items() as i32)
+                .filter_map(|index| list.row_at_index(index))
+                .position(|row| row.widget_name().as_str().starts_with("bounded-"))
+                .unwrap();
+            let overlap = list.row_at_index(overlap_index as i32).unwrap();
             st.older_messages();
-            assert_eq!(list.observe_children().n_items(), 200);
+            assert_eq!(list.observe_children().n_items(), 201);
+            let reused_index = (0..list.observe_children().n_items() as i32)
+                .filter_map(|index| list.row_at_index(index))
+                .position(|row| row.widget_name() == overlap.widget_name())
+                .unwrap();
             assert_eq!(
-                list.row_at_index(100).unwrap(),
-                overlap,
+                reused_index,
+                overlap_index + super::history_view::RENDER_LIMIT / 2,
                 "overlapping rows are reused when paging"
             );
             assert!(!st.view_latest);
@@ -4412,7 +4746,8 @@ mod tests {
             let st = state.borrow();
             assert!(!st.view_latest);
             assert!(st.chat_rendered.iter().any(|id| id == "search-10"));
-            assert!(st.chat_rendered.len() <= 200);
+            // Render items: up to RENDER_LIMIT messages plus a few date chips.
+            assert!(st.chat_rendered.len() <= super::history_view::RENDER_LIMIT + 8);
             assert!(st.threads["42"].messages.len() <= 600);
             st.shutdown();
         });

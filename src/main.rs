@@ -59,6 +59,14 @@ fn main() -> glib::ExitCode {
             return;
         }
         ui::load_css();
+        // In dev runs (cargo run from the repo root) the bundled icons are not
+        // installed yet; point the icon theme at the source tree so the app
+        // and action icons resolve anyway.
+        if std::path::Path::new("data/icons/hicolor").is_dir() {
+            if let Some(display) = gtk4::gdk::Display::default() {
+                gtk4::IconTheme::for_display(&display).add_search_path("data/icons");
+            }
+        }
         setup_app_actions(app);
 
         // Bridge tokio tasks → GTK main loop. glib::Sender is gone in glib 0.21,

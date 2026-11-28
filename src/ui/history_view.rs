@@ -166,16 +166,26 @@ impl AppState {
                         .chars()
                         .take(160)
                         .collect();
-                    let label = Label::new(Some(&format!(
-                        "{sender} · {}\n{preview}",
+                    // Two fixed-height lines (who/when + preview) so result
+                    // rows stay uniform instead of wrapping raggedly.
+                    let meta = Label::new(Some(&format!(
+                        "{sender} · {}",
                         super::time_str(message.ts)
                     )));
-                    label.set_xalign(0.0);
-                    label.set_wrap(true);
-                    label.set_margin_top(6);
-                    label.set_margin_bottom(6);
+                    meta.set_xalign(0.0);
+                    meta.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    meta.add_css_class("caption");
+                    meta.add_css_class("dim-label");
+                    let preview_label = Label::new(Some(&preview));
+                    preview_label.set_xalign(0.0);
+                    preview_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                    content.set_margin_top(6);
+                    content.set_margin_bottom(6);
+                    content.append(&meta);
+                    content.append(&preview_label);
                     let row = ListBoxRow::builder()
-                        .child(&label)
+                        .child(&content)
                         .activatable(true)
                         .build();
                     row.set_widget_name(&message.msg_id);

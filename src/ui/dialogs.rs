@@ -134,6 +134,10 @@ pub fn show_forward_dialog(
         .default_width(360)
         .default_height(480)
         .build();
+    // Client-side chrome like the rest of the app's dialogs.
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new("Forward to…", "")));
+    win.set_titlebar(Some(&header));
 
     let search = gtk4::SearchEntry::new();
     search.set_placeholder_text(Some("Search conversations…"));

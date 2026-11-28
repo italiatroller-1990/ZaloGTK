@@ -78,6 +78,9 @@ pub struct MainUi {
     pub newer_btn: Button,
     pub latest_btn: Button,
     pub history_label: Label,
+    /// The history paging row (label + Older/Newer/Latest); hidden entirely
+    /// while the user reads the newest messages.
+    pub history_controls: Box,
     /// Emoji picker button (small static grid next to the stickers).
     pub emoji_btn: Button,
     pub emoji_popover: gtk4::Popover,
@@ -272,7 +275,7 @@ impl MainUi {
         attachment_btn.set_tooltip_text(Some("Attach file or photo"));
 
         // Sticker button & popover
-        let sticker_btn = Button::from_icon_name("face-smile-symbolic");
+        let sticker_btn = Button::from_icon_name("sticker-symbolic");
         sticker_btn.add_css_class("flat");
         sticker_btn.set_tooltip_text(Some("Stickers"));
 
@@ -317,7 +320,7 @@ impl MainUi {
 
         // Emoji button: a small static grid of common emoji, inserted at the
         // composer cursor.
-        let emoji_btn = Button::from_icon_name("emoji-symbols-symbolic");
+        let emoji_btn = Button::from_icon_name("face-smile-symbolic");
         emoji_btn.add_css_class("flat");
         emoji_btn.set_tooltip_text(Some("Emoji"));
 
@@ -370,6 +373,7 @@ impl MainUi {
         let latest_btn = Button::with_label("Latest");
         for button in [&older_btn, &newer_btn, &latest_btn] {
             button.add_css_class("flat");
+            button.add_css_class("pill");
         }
         older_btn.set_tooltip_text(Some("Load older messages"));
         newer_btn.set_tooltip_text(Some("Load newer saved messages"));
@@ -471,6 +475,7 @@ impl MainUi {
             newer_btn,
             latest_btn,
             history_label,
+            history_controls,
             emoji_btn,
             emoji_popover,
             emoji_grid,

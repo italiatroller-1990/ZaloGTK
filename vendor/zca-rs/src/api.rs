@@ -414,23 +414,28 @@ pub(crate) async fn change_group_avatar(
     run_upload(http, session, &planned, bytes).await.map(|_| ())
 }
 
-/// group id → group name.
+/// group id → group name. `getmg-v2` rejects a request that carries too many
+/// ids with "Tham số không hợp lệ" (a client passing 34+ ids at once hits it;
+/// batches of 5 are verified to pass), so the ids go out in small chunks and
+/// the answers are merged.
 pub(crate) async fn group_names(
     http: &Http,
     session: &Session,
     ids: &[String],
 ) -> Result<HashMap<String, String>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let map: serde_json::Map<String, Value> = ids.iter().map(|id| (id.clone(), json!(0))).collect();
-    let params = json!({"gridVerMap": Value::Object(map).to_string()});
-    let data = post(http, session, "group", "/api/group/getmg-v2", &params).await?;
+    /// Request size safely below the server's per-request id limit.
+    const BATCH: usize = 5;
     let mut out = HashMap::new();
-    if let Some(m) = data["gridInfoMap"].as_object() {
-        for (id, info) in m {
-            if let Some(n) = info["name"].as_str() {
-                out.insert(id.clone(), n.to_string());
+    for chunk in ids.chunks(BATCH) {
+        let map: serde_json::Map<String, Value> =
+            chunk.iter().map(|id| (id.clone(), json!(0))).collect();
+        let params = json!({"gridVerMap": Value::Object(map).to_string()});
+        let data = post(http, session, "group", "/api/group/getmg-v2", &params).await?;
+        if let Some(m) = data["gridInfoMap"].as_object() {
+            for (id, info) in m {
+                if let Some(n) = info["name"].as_str() {
+                    out.insert(id.clone(), n.to_string());
+                }
             }
         }
     }
@@ -966,6 +971,46 @@ mod tests {
         (base, rx)
     }
 
+    /// Like [`serve_once`], but answers `count` sequential connections with the
+    /// same `reply` and hands every request head/body back (batched endpoints
+    /// open one connection per chunk: `Connection: close` stops reuse).
+    fn serve_many(count: usize, reply: String) -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = sock.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = sock.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes());
+                let _ = tx.send((head, buf[head_end..head_end + len].to_vec()));
+            }
+        });
+        (base, rx)
+    }
+
     fn encrypted_reply(key: &str, inner: Value) -> String {
         json!({
             "error_code": 0,
@@ -1107,6 +1152,64 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn group_names_splits_ids_into_batches_below_the_server_limit() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        // Seven ids against the verified-safe batch of five: two requests.
+        let ids: Vec<String> = (1..=7).map(|i| format!("6000000000000{i:04}")).collect();
+        let mut grid = serde_json::Map::new();
+        for (index, id) in ids.iter().enumerate() {
+            grid.insert(id.clone(), json!({"name": format!("Group {index}")}));
+        }
+        let key = B64.encode([11u8; 16]);
+        // `post` unwraps the HTTP envelope, then the encrypted one.
+        let reply = encrypted_reply(
+            &key,
+            json!({"error_code": 0, "data": {"gridInfoMap": grid}}),
+        );
+        let (base, rx) = serve_many(2, reply);
+        let session = Session {
+            uid: "1".into(),
+            secret_key: key.clone(),
+            ws_urls: vec![],
+            service_map: json!({"group": [base]}),
+            settings: Value::Null,
+        };
+        let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
+
+        let names = group_names(&http, &session, &ids).await.unwrap();
+        assert_eq!(names.len(), 7);
+        assert_eq!(names[&ids[2]], "Group 2");
+        assert_eq!(names[&ids[5]], "Group 5");
+
+        // Every request carries one decrypted `gridVerMap` of at most five
+        // ids; exactly two requests went out.
+        let mut batches: Vec<serde_json::Map<String, Value>> = Vec::new();
+        for _ in 0..2 {
+            let (_, body) = rx.recv().unwrap();
+            let form = String::from_utf8_lossy(&body).to_string();
+            let enc = form
+                .strip_prefix("params=")
+                .and_then(|rest| percent_encoding::percent_decode_str(rest).decode_utf8().ok())
+                .map(String::from)
+                .unwrap();
+            let params: Value =
+                serde_json::from_str(&crypto::decode_aes(&key, &enc).unwrap()).unwrap();
+            batches.push(
+                serde_json::from_str(params["gridVerMap"].as_str().unwrap()).unwrap_or_default(),
+            );
+        }
+        assert!(rx.try_recv().is_err(), "no extra requests were made");
+        let sizes: Vec<usize> = batches.iter().map(|batch| batch.len()).collect();
+        assert_eq!(sizes, [5, 2]);
+        let sent: Vec<std::collections::HashSet<String>> = batches
+            .iter()
+            .map(|batch| batch.keys().cloned().collect())
+            .collect();
+        assert_eq!(sent[0], ids[..5].iter().cloned().collect());
+        assert_eq!(sent[1], ids[5..].iter().cloned().collect());
     }
 
     #[tokio::test]

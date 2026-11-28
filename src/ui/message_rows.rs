@@ -2,6 +2,7 @@
 
 use gtk4::prelude::*;
 use gtk4::{Align, Button, Label, Orientation, Picture, ScrolledWindow, Widget};
+use libadwaita as adw;
 use zca_rust::{Client, ReactionIcon, ThreadType, ZaloMessage};
 
 use crate::event::UiEvent;
@@ -47,11 +48,14 @@ pub(crate) struct SaveTarget {
 }
 
 /// Build one message row; returns image targets to download: (slot, url),
-/// and attachment cards to wire: (msg id, url, filename, button).
+/// and attachment cards to wire: (msg id, url, filename, button). `grouped`
+/// marks a continuation of a run from the same sender (the identity line is
+/// skipped and the bubble tucks in under the one above).
 pub(crate) fn message_row(
     m: &ZaloMessage,
     deco: RowDeco,
     ctx: &RowCtx,
+    grouped: bool,
 ) -> (Widget, Vec<(ImageSlot, String)>, Vec<SaveTarget>) {
     let mut images: Vec<(ImageSlot, String)> = Vec::new();
     let mut saves: Vec<SaveTarget> = Vec::new();
@@ -297,35 +301,47 @@ pub(crate) fn message_row(
     } else {
         m.d_name.clone()
     };
-    // Receipt ticks go on own messages: "You · 12:30 ✓✓".
-    let meta_text = if m.is_self {
-        format!("{sender} · {} {}", time_str(m.ts), deco.receipt.marks())
-    } else {
-        format!("{sender} · {}", time_str(m.ts))
-    };
+    // Receipt ticks go on own messages, as their own color-coded label next
+    // to the meta line ("You · 12:30  ✓✓") so Delivered and Seen differ.
+    let meta_text = format!("{sender} · {}", time_str(m.ts));
     let meta = Label::new(Some(&meta_text));
     meta.set_halign(if m.is_self { Align::End } else { Align::Start });
     meta.add_css_class("caption");
+    meta.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    meta.set_max_width_chars(40);
 
-    // The row is a vertical box: the sender/timestamp header is always the
-    // first child, so it sits above the bubble/photo and can never overlap
-    // them. halign END for own messages, START for incoming.
+    // The row is a vertical box: the sender/timestamp header is the first
+    // child, so it sits above the bubble/photo and can never overlap them.
+    // halign END for own messages, START for incoming. Grouped continuation
+    // rows drop the identity line but keep the bubble aligned with the text
+    // above it (24 px avatar + 6 px gap).
+    const GROUP_INDENT: i32 = 30;
     let root = gtk4::Box::new(Orientation::Vertical, 4);
     root.set_halign(if m.is_self { Align::End } else { Align::Start });
-    root.set_margin_top(6);
+    root.set_margin_top(if grouped { 2 } else { 6 });
     root.set_margin_bottom(6);
     root.set_margin_start(12);
     root.set_margin_end(12);
-    let identity = gtk4::Box::new(Orientation::Horizontal, 6);
-    identity.append(&super::avatars::AvatarStore::widget(
-        &ctx.avatars,
-        &m.uid_from,
-        &sender,
-        24,
-    ));
-    identity.append(&meta);
-    root.append(&identity);
-    root.append(&bubble);
+    if grouped {
+        if !m.is_self {
+            bubble.set_margin_start(GROUP_INDENT);
+        }
+        root.append(&bubble);
+    } else {
+        let identity = gtk4::Box::new(Orientation::Horizontal, 6);
+        identity.append(&super::avatars::AvatarStore::widget(
+            &ctx.avatars,
+            &m.uid_from,
+            &sender,
+            24,
+        ));
+        identity.append(&meta);
+        if m.is_self {
+            identity.append(&receipt_mark(deco.receipt));
+        }
+        root.append(&identity);
+        root.append(&bubble);
+    }
 
     // Reaction summary: one pill per icon with the number of people.
     if !deco.reactions.is_empty() {
@@ -345,7 +361,9 @@ pub(crate) fn message_row(
         }
         let pills = gtk4::Box::new(Orientation::Horizontal, 4);
         pills.set_halign(if m.is_self { Align::End } else { Align::Start });
-        pills.set_margin_start(10);
+        // Align pills with the bubble above: indented for grouped incoming
+        // messages, flush at the row edge otherwise.
+        pills.set_margin_start(if grouped && !m.is_self { 30 + 10 } else { 10 });
         pills.set_margin_end(10);
         for (_, emoji, count) in icons {
             let text = if count > 1 {
@@ -374,6 +392,36 @@ pub(crate) fn message_row(
     }
 
     (root.upcast(), images, saves)
+}
+
+/// The color-coded receipt marker shown next to own messages' meta line.
+fn receipt_mark(receipt: Receipt) -> Label {
+    let mark = Label::new(Some(receipt.marks()));
+    mark.add_css_class("caption");
+    mark.add_css_class(match receipt {
+        Receipt::Sent => "receipt-sent",
+        Receipt::Delivered => "receipt-delivered",
+        Receipt::Seen => "receipt-seen",
+    });
+    mark.set_valign(Align::Center);
+    mark.set_tooltip_text(Some(match receipt {
+        Receipt::Sent => "Sent",
+        Receipt::Delivered => "Delivered",
+        Receipt::Seen => "Seen",
+    }));
+    mark
+}
+
+/// A centered date chip separating message days ("Today", "Yesterday", …).
+pub(crate) fn date_chip_row(label: &str) -> Widget {
+    let chip = Label::new(Some(label));
+    chip.add_css_class("date-chip");
+    let wrap = gtk4::Box::new(Orientation::Horizontal, 0);
+    wrap.set_halign(Align::Center);
+    wrap.set_margin_top(4);
+    wrap.set_margin_bottom(4);
+    wrap.append(&chip);
+    wrap.upcast()
 }
 
 /// The right-click reaction and action picker (reactions, reply, copy, recall).
@@ -764,6 +812,10 @@ pub(crate) fn open_lightbox(
         .default_width(700)
         .default_height(500)
         .build();
+    // Client-side chrome like the rest of the app's dialogs.
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new("Photo", "")));
+    win.set_titlebar(Some(&header));
     let pic = Picture::for_paintable(texture);
     pic.set_can_shrink(false);
     let frame = gtk4::Fixed::new();
@@ -778,15 +830,22 @@ pub(crate) fn open_lightbox(
     controls.set_margin_top(6);
     controls.set_margin_bottom(6);
     let percent = Label::new(None);
+    percent.add_css_class("caption");
+    percent.add_css_class("dim-label");
     let scale = std::rc::Rc::new(std::cell::Cell::new(1.0f64));
     let (width, height) = (texture.width(), texture.height());
-    for (name, label, factor) in [
-        ("zoom-out", "−", 0.8),
-        ("zoom-in", "+", 1.25),
-        ("zoom-actual", "1:1", 0.0),
-        ("zoom-fit", "Fit", -1.0),
+    for (name, icon, label, factor) in [
+        ("zoom-out", Some("zoom-out-symbolic"), None, 0.8),
+        ("zoom-in", Some("zoom-in-symbolic"), None, 1.25),
+        ("zoom-actual", None, Some("1:1"), 0.0),
+        ("zoom-fit", None, Some("Fit"), -1.0),
     ] {
-        let button = Button::with_label(label);
+        let button = match (icon, label) {
+            (Some(icon), _) => Button::from_icon_name(icon),
+            (_, Some(label)) => Button::with_label(label),
+            _ => unreachable!("every zoom control has an icon or a label"),
+        };
+        button.add_css_class("flat");
         button.set_widget_name(name);
         button.set_tooltip_text(Some(match name {
             "zoom-in" => "Zoom in",
@@ -817,14 +876,42 @@ pub(crate) fn open_lightbox(
         controls.append(&button);
     }
     controls.append(&percent);
-    let initial = (700.0 / f64::from(width))
-        .min(450.0 / f64::from(height))
-        .min(1.0);
-    scale.set(initial);
-    apply_zoom(&frame, &pic, &percent, width, height, initial);
+    // Fit to the real viewport once it has been laid out: the old guess
+    // assumed a fixed window size and came out wrong.
+    scale.set(1.0);
+    apply_zoom(&frame, &pic, &percent, width, height, 1.0);
+    {
+        let (frame, pic, percent, scale, scroll) = (
+            frame.clone(),
+            pic.clone(),
+            percent.clone(),
+            scale.clone(),
+            scroll.clone(),
+        );
+        win.connect_map(move |_| {
+            let (frame, pic, percent, scale, scroll) = (
+                frame.clone(),
+                pic.clone(),
+                percent.clone(),
+                scale.clone(),
+                scroll.clone(),
+            );
+            gtk4::glib::idle_add_local_once(move || {
+                let (w, h) = (
+                    f64::from(scroll.width().max(1)),
+                    f64::from(scroll.height().max(1)),
+                );
+                let fit = (w / f64::from(width))
+                    .min(h / f64::from(height))
+                    .min(1.0);
+                scale.set(fit);
+                apply_zoom(&frame, &pic, &percent, width, height, fit);
+            });
+        });
+    }
     let content = gtk4::Box::new(Orientation::Vertical, 0);
-    content.append(&controls);
     content.append(&scroll);
+    content.append(&controls);
     win.set_child(Some(&content));
     win.present();
     win
@@ -894,6 +981,7 @@ mod tests {
                     reactions: vec![],
                 },
                 &ctx,
+                false,
             );
             fn walk(widget: &gtk4::Widget, labels: &mut Vec<String>, open: &mut bool) {
                 if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
@@ -935,12 +1023,13 @@ mod tests {
             parent.present();
             let window = super::open_lightbox(&parent, &texture);
             let content = window.child().unwrap();
-            let controls = content.first_child().unwrap();
-            let scroll = controls
-                .next_sibling()
+            // The image is on top now; the zoom controls sit at the bottom.
+            let scroll = content
+                .first_child()
                 .unwrap()
                 .downcast::<gtk4::ScrolledWindow>()
                 .unwrap();
+            let controls = scroll.next_sibling().unwrap();
             let child = scroll.child().unwrap();
             let frame = child
                 .downcast_ref::<gtk4::Fixed>()
