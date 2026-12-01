@@ -237,7 +237,13 @@ pub async fn start_session(
         }
 
         // Choose the account's cache before any listener events can be ingested.
-        restore_account_cache(client.uid().to_string(), false, &tx).await;
+        restore_account_cache(
+            client.uid().to_string(),
+            false,
+            client.my_cloud_id().map(str::to_owned),
+            &tx,
+        )
+        .await;
 
         let _ = tx.unbounded_send(UiEvent::Ready {
             client: client.clone(),
@@ -501,7 +507,7 @@ pub async fn initialize_cache(tx: crate::session_scope::Sender) {
         .blocking(move || crate::account_cache::last_account(&root))
         .await
     {
-        Ok(Ok(Some((uid, legacy)))) => restore_account_cache(uid, legacy, &tx).await,
+        Ok(Ok(Some((uid, legacy)))) => restore_account_cache(uid, legacy, None, &tx).await,
         Ok(Ok(None)) => {}
         result => {
             let _ = tx.unbounded_send(UiEvent::Notice {
@@ -514,12 +520,14 @@ pub async fn initialize_cache(tx: crate::session_scope::Sender) {
 async fn restore_account_cache(
     uid: String,
     import_legacy: bool,
+    my_cloud_id: Option<String>,
     tx: &crate::session_scope::Sender,
 ) {
     let cache = match crate::account_cache::load_scoped(
         crate::store::data_dir(),
         uid.clone(),
         import_legacy,
+        my_cloud_id,
         tx.scope.clone(),
     )
     .await

@@ -116,6 +116,11 @@ impl Client {
         &self.inner.session.uid
     }
 
+    /// The direct conversation ID for My Cloud, when supplied at login.
+    pub fn my_cloud_id(&self) -> Option<&str> {
+        self.inner.session.my_cloud_id.as_deref()
+    }
+
     /// The device id of this session.
     pub fn imei(&self) -> &str {
         &self.inner.imei
@@ -593,6 +598,7 @@ mod tests {
     fn offline_client() -> Client {
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: String::new(),
             ws_urls: vec![],
             service_map: Value::Null,
@@ -652,6 +658,7 @@ mod tests {
         let settings = serde_json::json!({"features": {"sharefile": {"max_file": 20, "max_size_share_file_v3": 1, "chunk_size_file": 4, "restricted_ext_file": ["exe"]}}});
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: String::new(),
             ws_urls: vec![],
             service_map: Value::Null,

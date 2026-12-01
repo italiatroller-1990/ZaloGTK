@@ -8,6 +8,7 @@
 use crate::crypto::{self, Encoding};
 use crate::error::{brief, Error, Result};
 use crate::http::{api_headers, Http};
+use crate::message::id_of;
 use crate::params::ParamsEncryptor;
 use crate::Credentials;
 use serde::Serialize;
@@ -22,6 +23,7 @@ const WPA: &str = "https://wpa.chat.zalo.me/api/login";
 #[derive(Clone)]
 pub(crate) struct Session {
     pub uid: String,
+    pub my_cloud_id: Option<String>,
     /// base64 AES key for all subsequent API params/responses. Never log it.
     pub secret_key: String,
     pub ws_urls: Vec<String>,
@@ -136,7 +138,10 @@ async fn get_server_info(http: &Http, creds: &Credentials) -> Result<Value> {
 pub(crate) async fn login_cookie(http: &Http, creds: &Credentials) -> Result<Session> {
     let info = get_login_info(http, creds).await?;
     let server = get_server_info(http, creds).await?;
+    parse_session(&info, &server)
+}
 
+fn parse_session(info: &Value, server: &Value) -> Result<Session> {
     let secret_key = info["zpw_enk"]
         .as_str()
         .ok_or_else(|| Error::protocol("login info without zpw_enk"))?
@@ -171,9 +176,34 @@ pub(crate) async fn login_cookie(http: &Http, creds: &Credentials) -> Result<Ses
 
     Ok(Session {
         uid,
+        my_cloud_id: id_of(&info["send2me_id"]).filter(|id| !matches!(id.trim(), "" | "0" | "-1")),
         secret_key,
         ws_urls,
         service_map: info["zpw_service_map_v3"].clone(),
         settings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn login_preserves_the_separate_my_cloud_id_when_present() {
+        let mut info = json!({"uid": "123", "zpw_enk": "test-key"});
+        let server = Value::Null;
+        assert_eq!(parse_session(&info, &server).unwrap().my_cloud_id, None);
+
+        let cloud_id = 9_876_543_210_123_456_789u64;
+        for wire in [json!(cloud_id.to_string()), json!(cloud_id)] {
+            info["send2me_id"] = wire;
+            let session = parse_session(&info, &server).unwrap();
+            assert_eq!(session.uid, "123");
+            assert_eq!(session.my_cloud_id, Some(cloud_id.to_string()));
+        }
+
+        info["send2me_id"] = json!("0");
+        assert_eq!(parse_session(&info, &server).unwrap().my_cloud_id, None);
+    }
 }

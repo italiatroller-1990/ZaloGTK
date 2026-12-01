@@ -486,6 +486,7 @@ mod tests {
         let http = Http::new(crate::DEFAULT_USER_AGENT, crate::CookieJar::new()).unwrap();
         let session = Session {
             uid: "me".into(),
+            my_cloud_id: None,
             secret_key: String::new(),
             ws_urls: vec![format!("ws://{address}")],
             service_map: Value::Null,

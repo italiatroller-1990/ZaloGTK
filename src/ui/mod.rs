@@ -1945,22 +1945,32 @@ impl AppState {
 
     // ================= sidebar =================
 
+    fn my_cloud_ids(&self) -> [&str; 2] {
+        // My Cloud has its own conversation ID. An existing direct contact
+        // with the account's UID also represents the signed-in user.
+        let cloud_id = self
+            .client
+            .as_ref()
+            .and_then(Client::my_cloud_id)
+            .or_else(|| {
+                self.cached_contacts
+                    .as_ref()
+                    .filter(|snapshot| snapshot.own_uid == self.own_uid)
+                    .and_then(|snapshot| snapshot.my_cloud_id.as_deref())
+            })
+            .unwrap_or_default();
+        [&self.own_uid, cloud_id]
+    }
+
     fn name_of(&self, thread_id: &str, thread_type: ThreadType, fallback: &str) -> String {
-        if !self.own_uid.is_empty() && thread_id == self.own_uid && thread_type == ThreadType::User
-        {
-            return "Cloud của tôi ☁️".to_string();
-        }
-        let map = match thread_type {
-            ThreadType::Group => &self.groups,
-            ThreadType::User => &self.friends,
-        };
-        map.get(thread_id).cloned().unwrap_or_else(|| {
-            if fallback.is_empty() {
-                format!("{thread_type:?} {thread_id}")
-            } else {
-                fallback.to_string()
-            }
-        })
+        sidebar::name_of(
+            &self.friends,
+            &self.groups,
+            thread_id,
+            thread_type,
+            fallback,
+            &self.my_cloud_ids(),
+        )
     }
 
     fn rebuild_sidebar(&mut self) {
@@ -1969,35 +1979,15 @@ impl AppState {
         // Build the full sidebar model from pure state. The underlying contact
         // lists (`friends` / `groups`) and `threads` are never mutated here:
         // selection only updates `self.selected`, it never removes a contact.
-        let mut convs: Vec<Conversation> = Sidebar::build(
+        let convs: Vec<Conversation> = Sidebar::build(
             &self.friends,
             &self.groups,
             &self.threads,
             &self.cached_meta,
             &self.conv_flags,
             &self.search,
+            &self.my_cloud_ids(),
         );
-
-        if !self.own_uid.is_empty() {
-            if let Some(c) = convs.iter_mut().find(|c| c.thread_id == self.own_uid) {
-                c.name = "Cloud của tôi ☁️".to_string();
-            } else {
-                convs.insert(
-                    0,
-                    Conversation {
-                        thread_id: self.own_uid.clone(),
-                        thread_type: ThreadType::User,
-                        name: "Cloud của tôi ☁️".to_string(),
-                        last_ts: 0,
-                        preview: "Tin nhắn cá nhân & lưu trữ".to_string(),
-                        is_self: false,
-                        unread: 0,
-                        muted: false,
-                        pinned: true,
-                    },
-                );
-            }
-        }
 
         self.convs = convs;
 
@@ -3310,13 +3300,10 @@ mod search_tests {
 
 pub use crate::model::preview_text;
 
-/// Context appended to send failures aimed at the self-chat: Zalo's web API
-/// rejects messages addressed to the sender's own uid (error 114 on the DM
-/// send endpoint), so notes to "Cloud của tôi" cannot go through unofficial
-/// clients. The bare server code alone would read like a bug.
+/// Zalo's web API rejects DMs addressed to the sender's account UID (error 114).
 fn self_send_failure_hint(own_uid: &str, thread_id: &str) -> &'static str {
     if !own_uid.is_empty() && thread_id == own_uid {
-        " (Zalo's web API refuses messages to the self-chat — Cloud của tôi — so notes to yourself cannot be sent yet)"
+        " (Zalo's web API refuses messages addressed to your own account ID)"
     } else {
         ""
     }
@@ -3360,8 +3347,8 @@ pub(crate) fn day_chip_label(ts_ms: i64, now: chrono::DateTime<chrono::Local>) -
 /// line (avatar + sender + time) and tuck in under the bubble above.
 pub(crate) fn groups_with(prev: &ZaloMessage, m: &ZaloMessage) -> bool {
     // Own messages all show as "You", whatever `uid_from` Zalo reported: the
-    // own uid, or "0" when the field is missing. The self-chat ("Cloud của
-    // tôi") mixes both, so compare ids only for other people's messages.
+    // own uid, or "0" when the field is missing. My Cloud mixes both, so
+    // compare ids only for other people's messages.
     let same_sender = m.is_self || prev.uid_from == m.uid_from;
     prev.is_self == m.is_self
         && same_sender
@@ -3417,9 +3404,9 @@ mod tests {
     }
 
     #[test]
-    fn self_send_failures_explain_the_cloud_limitation() {
+    fn send_failures_to_the_own_account_id_explain_the_error() {
         let hint = super::self_send_failure_hint("me", "me");
-        assert!(hint.contains("Cloud của tôi"), "the self-chat gets the hint");
+        assert!(hint.contains("own account ID"));
         assert_eq!(super::self_send_failure_hint("me", "friend"), "");
         assert_eq!(super::self_send_failure_hint("", "me"), "");
     }
@@ -3511,23 +3498,34 @@ mod tests {
             let minute = 60 * 1000;
             {
                 let mut st = state.borrow_mut();
-                // "Cloud của tôi" is the own-uid thread: every message in it
-                // is the account's own, with uid_from "me" or "0".
+                let mut cache = crate::account_cache::AccountCache::empty("me".into());
+                cache.contacts.my_cloud_id = Some("cloud".into());
+                st.restore_account_cache(cache);
+                assert!(st.convs.is_empty());
+
                 for (id, uid, ts) in [
                     ("c1", "me", noon),
                     ("c2", "me", noon + minute),
                     ("c3", "0", noon + 2 * minute),
                 ] {
-                    let message = test_message(id, uid, ts);
-                    assert_eq!(message.thread_id, st.own_uid);
+                    let raw = serde_json::json!({
+                        "uidFrom": uid, "idTo": "cloud", "msgId": id,
+                        "ts": ts, "msgType": "webchat", "content": "note",
+                    });
+                    let message = zca_rust::ZaloMessage::from_json(
+                        &raw,
+                        zca_rust::ThreadType::User,
+                        &st.own_uid,
+                    )
+                    .unwrap();
+                    assert_eq!(message.thread_id, "cloud");
                     assert!(message.is_self);
-                    st.ingest_with_render(message, false, false);
+                    st.ingest(message, false);
                 }
-                st.select_thread("me");
-                assert_eq!(
-                    st.name_of("me", zca_rust::ThreadType::User, ""),
-                    "Cloud của tôi ☁️"
-                );
+                assert_eq!(st.convs.len(), 1);
+                assert_eq!(st.convs[0].name, "My Cloud");
+                st.select_thread("cloud");
+                assert_eq!(st.main.as_ref().unwrap().header_title.title(), "My Cloud");
             }
             let list = state.borrow().main.as_ref().unwrap().messages.clone();
             let rows: Vec<gtk4::ListBoxRow> = (0..list.observe_children().n_items() as i32)
@@ -4628,6 +4626,7 @@ mod tests {
                 &st.cached_meta,
                 &st.conv_flags,
                 "alice",
+                &st.my_cloud_ids(),
             );
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].thread_id, "42");

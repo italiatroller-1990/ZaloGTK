@@ -155,7 +155,9 @@ browsing behavior and verification limits.
   preserved for animated files; older sprite strips play at 10 frames per
   second. Animation decoding and caching are bounded, and failed animation
   downloads fall back to the sticker's still image.
-- **Cloud của tôi (My Cloud)**: A dedicated personal chat for notes and cross-device file storage permanently pinned at the top of the conversation list.
+- **My Cloud (Cloud của tôi)**: Zalo's personal chat for notes and cross-device
+  file storage appears as `My Cloud` among the account's existing conversations
+  or contacts.
 - **New Chat / New Group**: The sidebar `+` button opens a dialog with two pages:
   - *New Chat* looks up a Zalo user by phone number (`client.find_user()`), then can open a direct chat immediately or send a friend request (`client.send_friend_request()`).
   - *New Group* uses the friend list loaded with `get_all_friends` (`client.friends()`), lets the user select members and an optional name/avatar, and creates the group with `client.create_group()`.

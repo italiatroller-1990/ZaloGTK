@@ -38,6 +38,7 @@ impl Sidebar {
         cached_meta: &HashMap<String, (ThreadType, i64, i64)>,
         flags: &HashMap<String, (bool, bool)>,
         search: &str,
+        my_cloud_ids: &[&str],
     ) -> Vec<Conversation> {
         let mut convs: Vec<Conversation> = threads
             .iter()
@@ -48,6 +49,7 @@ impl Sidebar {
                     tid,
                     t.thread_type,
                     t.summary.as_ref().map(|m| m.name.as_str()).unwrap_or(""),
+                    my_cloud_ids,
                 );
                 let last_ts = t.summary.as_ref().map(|m| m.ts).unwrap_or(0);
                 let preview = t
@@ -80,7 +82,7 @@ impl Sidebar {
             if convs.iter().any(|c| c.thread_id == *tid) {
                 continue;
             }
-            let name = name_of(friends, groups, tid, *tt, "");
+            let name = name_of(friends, groups, tid, *tt, "", my_cloud_ids);
             let (muted, pinned) = flags.get(tid).copied().unwrap_or((false, false));
             convs.push(Conversation {
                 thread_id: tid.clone(),
@@ -96,12 +98,12 @@ impl Sidebar {
         }
 
         // Contacts without any thread/cached entry: always present.
-        for (uid, name) in friends {
+        for uid in friends.keys() {
             if !convs.iter().any(|c| c.thread_id == *uid) {
                 convs.push(Conversation {
                     thread_id: uid.clone(),
                     thread_type: ThreadType::User,
-                    name: name.clone(),
+                    name: name_of(friends, groups, uid, ThreadType::User, "", my_cloud_ids),
                     last_ts: 0,
                     preview: String::new(),
                     is_self: false,
@@ -144,13 +146,18 @@ impl Sidebar {
     }
 }
 
-fn name_of(
+pub(super) fn name_of(
     friends: &HashMap<String, String>,
     groups: &HashMap<String, String>,
     thread_id: &str,
     thread_type: ThreadType,
     fallback: &str,
+    my_cloud_ids: &[&str],
 ) -> String {
+    if thread_type == ThreadType::User && !thread_id.is_empty() && my_cloud_ids.contains(&thread_id)
+    {
+        return "My Cloud".to_string();
+    }
     let map = match thread_type {
         ThreadType::Group => groups,
         ThreadType::User => friends,
@@ -291,7 +298,15 @@ mod tests {
         let cached = HashMap::new();
         // u2 is older but pinned: it comes before the newer u1.
         let flags = HashMap::from([("u2".into(), (false, true))]);
-        let convs = Sidebar::build(&friends(), &HashMap::new(), &threads, &cached, &flags, "");
+        let convs = Sidebar::build(
+            &friends(),
+            &HashMap::new(),
+            &threads,
+            &cached,
+            &flags,
+            "",
+            &[],
+        );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u2", "u1"]);
         assert!(convs[0].pinned);
@@ -308,6 +323,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u1", "u2"]); // u2 has no thread but stays selectable
@@ -325,6 +341,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         let second = Sidebar::build(
             &friends(),
@@ -333,6 +350,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         assert_eq!(
             first
@@ -357,6 +375,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "zzz-no-match",
+            &[],
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         // search filtering is conservative for friends-without-threads here
@@ -379,6 +398,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u1", "u2"]);
@@ -396,6 +416,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["u2", "u1"]); // u2 from cache, u1 pending friend
@@ -415,6 +436,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         let ids: Vec<_> = first.iter().map(|c| c.thread_id.as_str()).collect();
         // Both friends have no activity, so sort by name even with an empty thread.
@@ -435,6 +457,7 @@ mod tests {
             &cached,
             &HashMap::new(),
             "",
+            &[],
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         assert_eq!(ids, vec!["g1"]);
@@ -452,9 +475,82 @@ mod tests {
             &cached,
             &HashMap::new(),
             "alice",
+            &[],
         );
         let ids: Vec<_> = convs.iter().map(|c| c.thread_id.as_str()).collect();
         // Only Alice should match
         assert_eq!(ids, vec!["u1"]);
+    }
+
+    #[test]
+    fn self_contact_is_searchable_as_my_cloud_without_a_thread() {
+        let friends = HashMap::from([("me".into(), "Sam".into()), ("other".into(), "Sam".into())]);
+        let groups = HashMap::new();
+        let threads = HashMap::new();
+        let cached = HashMap::new();
+        let flags = HashMap::new();
+        let my_cloud_ids = ["me", "cloud"];
+        let convs = Sidebar::build(
+            &friends,
+            &groups,
+            &threads,
+            &cached,
+            &flags,
+            "my cloud",
+            &my_cloud_ids,
+        );
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].thread_id, "me");
+        assert_eq!(convs[0].name, "My Cloud");
+
+        let convs = Sidebar::build(
+            &friends,
+            &groups,
+            &threads,
+            &cached,
+            &flags,
+            "sam",
+            &my_cloud_ids,
+        );
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].thread_id, "other");
+    }
+
+    #[test]
+    fn my_cloud_uses_the_existing_direct_conversation() {
+        let my_cloud_ids = ["me", "cloud"];
+        let friends = friends();
+        let groups = HashMap::new();
+        let threads = HashMap::new();
+        let flags = HashMap::new();
+        let mut cached = HashMap::from([("cloud".into(), (ThreadType::Group, 50, 0))]);
+        let convs = Sidebar::build(
+            &friends,
+            &groups,
+            &threads,
+            &cached,
+            &flags,
+            "",
+            &my_cloud_ids,
+        );
+        assert_eq!(convs.len(), 3);
+        assert_eq!(convs[0].name, "Group cloud");
+        assert!(convs.iter().all(|conv| conv.name != "My Cloud"));
+
+        cached.insert("cloud".into(), (ThreadType::User, 50, 0));
+        let convs = Sidebar::build(
+            &friends,
+            &groups,
+            &threads,
+            &cached,
+            &flags,
+            "my cloud",
+            &my_cloud_ids,
+        );
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].thread_id, "cloud");
+        assert_eq!(convs[0].name, "My Cloud");
+        assert_eq!(convs[0].last_ts, 50);
+        assert!(!convs[0].pinned);
     }
 }

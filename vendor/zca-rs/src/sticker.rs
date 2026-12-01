@@ -288,6 +288,7 @@ mod tests {
         });
         let session = Session {
             uid: "me".into(),
+            my_cloud_id: None,
             secret_key: key,
             ws_urls: vec![],
             service_map: json!({"sticker": [base]}),

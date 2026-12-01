@@ -46,13 +46,21 @@ pub fn last_account(root: &Path) -> Result<Option<(String, bool)>, String> {
 
 #[cfg(test)]
 pub async fn load(root: PathBuf, uid: String, import_legacy: bool) -> Result<AccountCache, String> {
-    load_scoped(root, uid, import_legacy, crate::session_scope::Scope::new()).await
+    load_scoped(
+        root,
+        uid,
+        import_legacy,
+        None,
+        crate::session_scope::Scope::new(),
+    )
+    .await
 }
 
 pub async fn load_scoped(
     root: PathBuf,
     uid: String,
     import_legacy: bool,
+    my_cloud_id: Option<String>,
     scope: crate::session_scope::Scope,
 ) -> Result<AccountCache, String> {
     let identity = uid.clone();
@@ -81,13 +89,16 @@ pub async fn load_scoped(
             }
             let db = Db::open(&path).map_err(|e| e.to_string())?;
             let contacts_path = directory.join("contacts.json");
-            let contacts = Snapshot::load(&contacts_path)?
+            let mut contacts = Snapshot::load(&contacts_path)?
                 .filter(|snapshot| snapshot.own_uid == identity)
                 .or(legacy)
                 .unwrap_or_else(|| Snapshot {
                     own_uid: identity.clone(),
                     ..Default::default()
                 });
+            if let Some(id) = my_cloud_id {
+                contacts.my_cloud_id = Some(id);
+            }
             contacts.save(&contacts_path)?;
             Snapshot {
                 own_uid: identity,
@@ -141,7 +152,16 @@ mod tests {
             last_account(&root).unwrap(),
             Some(("account-a".into(), true))
         );
-        let a = load(root.clone(), "account-a".into(), true).await.unwrap();
+        let a = load_scoped(
+            root.clone(),
+            "account-a".into(),
+            true,
+            Some("cloud-a".into()),
+            crate::session_scope::Scope::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(a.contacts.my_cloud_id.as_deref(), Some("cloud-a"));
         assert_eq!(a.conversations.len(), 1);
         assert_eq!(
             a.db.unwrap().load_thread("friend", 20).await.unwrap()[0]
@@ -153,6 +173,7 @@ mod tests {
         );
         let b = load(root.clone(), "account-b".into(), false).await.unwrap();
         assert!(b.conversations.is_empty());
+        assert_eq!(b.contacts.my_cloud_id, None);
         let mut raw_b = raw.clone();
         raw_b["idTo"] = "account-b".into();
         raw_b["content"] = "B's message".into();
@@ -169,6 +190,7 @@ mod tests {
         );
         let a = load(root.clone(), "account-a".into(), false).await.unwrap();
         let b = load(root.clone(), "account-b".into(), false).await.unwrap();
+        assert_eq!(a.contacts.my_cloud_id.as_deref(), Some("cloud-a"));
         assert_eq!(
             a.db.unwrap().load_thread("friend", 20).await.unwrap()[0]
                 .clone()

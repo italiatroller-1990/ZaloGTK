@@ -1025,6 +1025,7 @@ mod tests {
         let (base, _rx) = serve_once(encrypted_reply(&key, inner));
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: key,
             ws_urls: vec![],
             service_map: json!({"profile": [base]}),
@@ -1054,6 +1055,7 @@ mod tests {
             let (base, _rx) = serve_once(wire.to_string());
             let session = Session {
                 uid: "1".into(),
+                my_cloud_id: None,
                 secret_key: key,
                 ws_urls: vec![],
                 service_map: json!({"profile": [base]}),
@@ -1129,6 +1131,7 @@ mod tests {
             ));
             let session = Session {
                 uid: "1".into(),
+                my_cloud_id: None,
                 secret_key: key,
                 ws_urls: vec![],
                 service_map: json!({"profile": [base]}),
@@ -1172,6 +1175,7 @@ mod tests {
         let (base, rx) = serve_many(2, reply);
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: key.clone(),
             ws_urls: vec![],
             service_map: json!({"group": [base]}),
@@ -1226,6 +1230,7 @@ mod tests {
             let (base, _rx) = serve_once(reply);
             let session = Session {
                 uid: "1".into(),
+                my_cloud_id: None,
                 secret_key: key,
                 ws_urls: vec![],
                 service_map: json!({"friend": [base]}),
@@ -1294,6 +1299,7 @@ mod tests {
         let (base, rx) = serve_once(reply);
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: key.clone(),
             ws_urls: vec![],
             service_map: json!({"friend": [base]}),
@@ -1332,6 +1338,7 @@ mod tests {
         let (base, rx) = serve_once(reply);
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: key.clone(),
             ws_urls: vec![],
             service_map: json!({"friend": [base]}),
@@ -1379,6 +1386,7 @@ mod tests {
         let (base, rx) = serve_once(reply);
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: key.clone(),
             ws_urls: vec![],
             service_map: json!({"group": [base]}),
@@ -1422,6 +1430,7 @@ mod tests {
         let (base, rx) = serve_once(reply);
         let session = Session {
             uid: "1".into(),
+            my_cloud_id: None,
             secret_key: key.clone(),
             ws_urls: vec![],
             service_map: json!({"file": [base]}),
